@@ -21,7 +21,8 @@ import tkinter as tk
 import urllib.error
 import urllib.request
 import webbrowser
-from collections import namedtuple
+import zipfile
+from collections import Counter, namedtuple
 from pathlib import Path
 
 import cv2
@@ -32,9 +33,16 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "1.5"
+VERSION = "1.6"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("1.6", ["Rejoins by itself when Roblox disconnects you.",
+             "Side farm: line up 3 stages and it takes turns.",
+             "New Stats page: what you earned today, this week and in total, and which farm pays best per hour.",
+             "Pick which of the 5 challenges to play.",
+             "Updates: press the message in the app and it restarts on the new version.",
+             "Make a report: one press puts everything we need to help you in one file.",
+             "Your PC no longer falls asleep while the macro runs."]),
     ("1.5", ["The Alex Macros Discord server is open. Press Discord in the top corner to join.",
              "Your own Discord messages are now under Alerts."]),
     ("1.4", ["New: Side farm. While the half-hourly challenges are done, it plays a Story or Legend stage you pick.",
@@ -53,8 +61,12 @@ STAGES = {"Story": {"maps": ["Hidden Leaf Village", "Syrup Village", "Soul Socie
           "Legend": {"maps": ["Hidden Leaf Village", "Enies Lobby", "Hueco Mundo"], "chapters": 3}}
 DIFFS = ["Easy", "Hard", "Nightmare"]
 METERS = list(range(75, 251, 25))
+SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what one farm stage is made of
+EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "1.6": "Made for long runs. The app now **gets back into the game by itself** after a disconnect, keeps your PC awake, "
+           "and can **take turns between 3 farm stages**. The new **Stats** page shows what you earned and which farm pays best per hour.",
     "1.5": "The Alex Macros server is open! Get help, share your farms, suggest features and hear about updates first. "
            "There is now a small **Discord** button in the top corner of the app that always brings you here.",
     "1.4": "The biggest update so far: the **Side farm**. When all 5 half-hourly challenges are done, the app no longer just waits. "
@@ -796,6 +808,46 @@ class Vision:
         return v, at
 
     def draw_amount(self, tile):
+        """Two readers that make different mistakes: the game's own letters drawn over the picture, and the screen reader."""
+        n = tile.shape[0]
+        a = self._votes(tile)
+        said, sure = self._line(tile[int(.07 * n):int(.29 * n), int(.05 * n):int(.86 * n)])
+        m = re.match(r"^[xX×]([\d., ]+)(.*)$", said)
+        b = int(re.sub(r"\D", "", m[1]) or 0) if m else 0
+        if a and a >= 1000 and a % 1000 == 0 and a != b and not re.search("[KM]", said):  # a digit taken for K or M
+            a = next((v for v in self.seen if v % 1000), None)
+            if not a:
+                return b or None
+        if not b or a == b or sure < .4 or re.search(r"\.\d{1,2}\D|[KM]", said):
+            return a
+        if a is None:
+            return b if sure > .6 and not m[2] else None
+        sa, sb = str(a), str(b)
+        if len(sa) == len(sb):
+            return b
+        if len(sb) >= len(sa) + 2 and sb.startswith(sa):  # the first reader stopped at a comma
+            return b
+        return b if len(sa) == len(sb) + 1 and sa.startswith(sb) and not m[2] else a
+
+    def _votes(self, tile):
+        n = tile.shape[0]
+        self.seen = []
+        if n >= 80:
+            return self._amount(tile)
+        soft = cv2.GaussianBlur(tile, (0, 0), 1.0)
+        looks = (tile, cv2.resize(tile, (n * 2, n * 2), interpolation=cv2.INTER_CUBIC),
+                 cv2.resize(tile, (n * 2, n * 2), interpolation=cv2.INTER_LANCZOS4)[1:, 1:],
+                 cv2.GaussianBlur(cv2.resize(tile, (n * 3, n * 3), interpolation=cv2.INTER_CUBIC), (3, 3), 0),
+                 np.clip(tile * 1.5 - soft * .5, 0, 255).astype(np.uint8))
+        votes = Counter(v for v in map(self._amount, looks) if v)
+        if not votes:
+            return None
+        top = max(votes, key=lambda v: (votes[v], v))
+        self.seen = sorted(votes, key=lambda v: (-votes[v], -v))
+        longer = [v for v in votes if len(str(v)) == len(str(top)) + 3 and str(v).startswith(str(top))]
+        return max(longer) if longer else top  # a comma was taken for the end of the number
+
+    def _amount(self, tile):
         blur = 200 / tile.shape[0]
         g = cv2.resize(tile, (200, 200), interpolation=cv2.INTER_CUBIC if blur > 1 else cv2.INTER_AREA).min(axis=2)
         best = (-1.0, None, None, None)
@@ -1130,6 +1182,7 @@ ASSETS = {
     'f_game': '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AAAAAP/sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/4MAAP/2AAD/4gAAAAAAAAAAAAD/zgAAAAAAAP/2AAD/zgAAAAAAAAAAAAAAAP9+/9j/7AAA/+IAAAAA/+QAAAAA/84AAP/xAAD/8QAA/84AAAAAAAAAAAAAAAAAAP/Y//YAAP/sAAD/4v/2/+wAAAAA/+z/7AAA//YAAAAAAAAAAAAAAAAAAAAA/8EAAAAAAAD/9gAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/av+I/37/7AAAAAD/sAAA/2r/zv+m/6v/zv/sAAD/iAAAAAD/pv+cAAD/sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/RAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/2/+wAAP/iAAD/zgAAAAAAAP/sAAAAAAAAAAAAAP/YAAAAAAAAAAAAAAAAAAAAAP+RAAD/7AAA/+IAAAAAAAAAAAAA/84AAAAAAAD/9gAA/60AAAAAAAAAAAAAAAD/nP+6AAD/9gAAAAAAAP+1/+IAAAAA/+z/7AAAAAAAAP/sAAD/7AAAAAAAAAAAAAAAAP/nAAD/zv/sAAAAAP/sAAAAAP/2AAAAAP/iAAD/zgAAAAAAAAAAAAAAAP/O/87/9gAA//YAAAAA/+IAAP/OAAAAAP/sAAAAAAAAAAAAAAAAAAAAAAAA/+z/gwAAAAAAAP+IAAAAAAAA/9gAAP+IAAAAAAAA/4gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/8QAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/2AAAAAAAAAAAAAAAAP/i/+wAAAAA/9gAAAAAAAAAAAAAAAAAAAAAAAD/7AAAAAAAAAAAAAAAAAAA/+wAAAAA/+wAAP/OAAAAAAAA/+wAAAAAAAAAAAAA/9gAAAAAAAAAAAAAAAAAAAAA/4gAAP/2AAD/7AAAAAAAAP/2AAD/7P/2//oAAP/2AAD/zgAAAAAAAAAAAAAAAAAA/9j/7AAA/+IAAAAA/+QAAAAA/84AAP/xAAD/9gAA/5wAAAAAAAAAFAAUAAAAAAAAAAAAAAAA/+IAAAAA/84AAAAA/90AAAAUAAAAAAAAAAAAAAAAAAAAAAAA/7UAAP/sAAD/2AAAAAAAAAAAAAD/2AAAAAAAAP/wAAAAAAAAAAAAAAAAAAAAAP+cAAD/9gAA//YAAAAAAAD/4gAAAAAAAAAAAAD/9gAA/60AAAAA/+wAAAAAAAD/7P9+AAAAAP/2AAAAAP/O/+IAAAAA/+z/4gAAAAAAAAAAAAAAAAAAAAAAAAAA/8kAAAAAAAD/9gAAAAAAAP/sAAAAAAAA//YAAAAAAAEAGgADAAQADAAOAA8AEAATABUAGQAaABsAHQAfACYAJwAoACkAKgAtAC4ALwAzADQAQQBSAFMAAgAXAAMAAwALAAQABAAMAAwADAANAA4ADgAOABAAEAAWABMAEwAPABUAFQAEABkAGQAGABoAGgAQABsAGwABAB0AHQARAB8AHwACACYAJgAIACcAKAAJACkAKQADACoAKgASAC0ALQAUAC4ALgAXAC8ALwAFADMAMwAKADQANAAVAEEAQQAHAFIAUwATAAIAFgABAAEAAQADAAMADQAJAAkABQAQABAAFQATABMADgAVABUABgAZABkACAAaABoADwAbABsAAwAdAB0AEAAgACAACgAjACMABAAnACgACwApACkAAgAtAC0AEwAuAC4AFgAvAC8ABwAzADMADAA0ADQAFABAAEAAEQBBAEEACQBSAFMAEgACAAAAAgAKAMAAAQDaAAQAAAA/AIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAAsAAf/iABQAAAAW/2oAGwAAAB8AAAAhAAAAKQAAACsAAAAwAAAAMgAAADMAAAACACQABAAAAIIAhgABAAoAAP/iAAAAAAAAAAAAAP/2AAAAAAACAA8AAQACAAAABwAHAAIACQALAAMADQANAAYAEQASAAcAFAAUAAkAFgAYAAoAHAAcAA0AHgAeAA4AIAAjAA8AKwAsABMAMAAyABUANQBAABgAQgBRACQAVABeADQAAgAAAAIACQABAAEAAQAbABsAAwAdAB0ABwAgACAABQAjACMABAApACkAAgAtAC0ACAAuAC4ACQAzADMABgABAAAACgAsAC4AA0RGTFQAFGhlYnIAHmxhdG4AHgAEAAAAAP//AAAAAAAAAAAAAAABAAEACAACAAAAFAACAAAAJAACd2dodAEAAAB3ZHRoAQEAAQAEABAAAQAAAAABBgK8AAAAAQABAAIBDgBkAAA=',
     'i_farm': 'UklGRggDAABXRUJQVlA4WAoAAAAQAAAAUwAAUwAAQUxQSFsCAAABkCPbtmI31+WMKezuKmfM9giYJsAgZmZW5shzUKhSpCGYmZ3/Du050BH0u/e+8zpTEhEQ3EhSJEVFLkMddA08QbZO6+ry8uXaddsCAD18eja7bXZzApUaZDNY7faIl6dV0MO+XeWJn1BuYjm1Af3JIYQcd3fWqXQ2wGIAIW2M3yB6yM+iVYQjPSzrE5FWTWqYEsOVFrak8KUkhYSkMTqpjEw6o1IXR/Sk1Z3UOpNeV+qgI/WwPhFpU/rv1ZO6OuGoTklfrSb/H4jUQUfqYR0j0oX0n3Z46P4OiymNCYtd94cOU7gD4FumMw24LX4CuE3gwp/NjkvVERg1opGV2ODPmXhWgapqTK0AK/F8CjpuFMazrieLBqq8imcRobmVFm0lT26SlwiYITzxOWyx3Lg5o0WkXbdQ8k4IHPihmI9YS+yh4mim5Md+YdTB73BUU3hA5KhvB4RT+39EjKsH/wP02zQd40rTmQRPNhnHg+azzDrw3R2RNo2v3IjcUvhVWBS/Fa6SMwWtGrlO3tAHGTtu89JoaZLIJKwqC+VZK8A4jRHY1SjUcWWOXNpBe8hFdTxYz/64Tj4mHlK/9aBmJpIp+X5AmpX2+pn7Jv+bjJX8btv2D8aqbSLuu3TqS8zw8nVzEHTS7EVIlz0eHjfZg6ArVkd33Y7xkB8KZ4vvkILybJ8+yL4FJxs6quPK+a/Z4j8F5T69sXPp2bM7mw3cf/Zsaaf7n/Oxe4/COGNCPWsSs3exqiaJK3F7FMNCrsmA11F7FJNCr+m4vYuPwShO5FsJcf1f0Uv7P9yCKgEAVlA4IIYAAABQCgCdASpUAFQAPi0OhkKhhuPrAAYAsS0hDgAFjV+AP4B+AH6Afn73+E0iTFuqTQj27g+9t0BrNIaEx6BJP+V4KpdL7yhLMZVivmddVVxk15i5hSHvPC53puOgAP6Tj506v51uuu9CespK/+zBOfO6IPnUO/O7c/OmJH872Ppg3ngQIAAAAA==',
     'i_chat': 'UklGRnwCAABXRUJQVlA4WAoAAAAQAAAAUwAAUwAAQUxQSOUBAAABkINt27E3T1jFmGrbtm3btm3b7Ziptm3btm3FyT18z4t+71t3iIgJoP9J15u07SUMfbltYm09mc7D8NPpNfSKhPHfuikNhBUHKGSNsUNMBimvS7DkaQ+ZqrBmBZmx3O1GIWRoWNN73AiZHVwBMrgot0XmM/OOjP7CfJLwB3vLrNsM/P6e8uNuqoQ0Gdkxs0TxXkNrSoQ0Gdkxs8otdxSNBIBBgjUA8CSYKxoJAINM2ALnt6RMQbAjuS1wfksqd1vJn7ul8JhBbqYDt457zCD3j8ePu6mwgfmUlMnHDeE2MJ+SGpD+EYDIOsSPc+wnPv0jAJF1yADyazKyY1oS5+8ztDqJ/ZqM7JiWFG8p+XO3VNx++68W+sa8NOsNE0mShxmkMSkd2IMyC7gr6c3JfIObI9OOAy4fVFzSVSbrjN0H9d+EsKWM32OBxiWiFvFw44NkMlREH0K4UXBnfpIfrq8EsxjuHESqPSJ1lXOshSujupJ6+mP6/A7ClUfTktbcPZc90RJ+Ed//8dIeOcmVKwQZHkKY0J6MX871fQdhVHUyfxkn+b4wWXCFyt0MZJ8zwWSf7UnIPhEeZMllMiPImitEsS3InksFn8uRRSdzL3KQTdNEOm6mJLuWfgdEBJJt/TvmoH8oAQBWUDggcAAAAHAGAJ0BKlQAVAA+LRCHQqGhDVfSAAwBYlpBigAAMLnOcmWRK7c0Imyj2zxEBYgcsdRSXz7wm7Mwj2cvAAD+/qU38eg/9r//+4ocL/g1s7///cX7N9nv///uL8lP//ncoGz/YZoKv//zuZF+QZwAAAA=',
+    'i_stats': 'UklGRnoBAABXRUJQVlA4WAoAAAAQAAAAUwAAUwAAQUxQSPQAAAABgFtt2/Lki7bulSel0GcB3PmHwHUCDpU77MGhSoVT6Qzurb7I599b/aSICEZuIynyLGOdhp5A6mlKcefhYTuHTPwVAOAxgsskUGUIlzXaEi5btE173SZtQyBgTVo+oxspDbcAcFVC5hz+ygmuy16gfDhRSdIgYZORqUDU65kEI65AuQLZkpHUQKoCQUCuAjF/WS5kXRwvw8s1Q5uWjKenXFJOCVc3rV0unibtlCbCL4d/diXj6Soxa8qKElGpDvZX5eLZFzNCYLTIzSbFX8FokZ1NmgQEZUhsEYNZsXEMRsRSH+a9JYm4NNWeDL9WayT/ToUAVlA4IGAAAABwBgCdASpUAFQAPi0Qh0KhoQ1XfgAMAWJaQhwAAEUuTI8UAc5a6iBDkaFkdR1ZxSd5W4TrspD5tH4LVAAA/uxCwh///9xfgANX//zpgB9fdFACIXf//7i/EV/9DMAAAAA=',
 }
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "AlexMacros"
@@ -1283,9 +1336,64 @@ class Tally:
         return ", ".join(f"{v} {k}" for k, v, _ in self.fields()) or "no rewards read"
 
 
+class History:
+    """What was won, per day, in one small file on this PC."""
+
+    def __init__(self, path):
+        self.path = path
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            self.days = {str(k): v for k, v in d["days"].items() if isinstance(v, dict)}
+        except Exception:
+            self.days = {}
+
+    def add(self, name, won, lost, secs, items):
+        """name: "" for the half-hourly challenges, else the farmed stage."""
+        day = self.days.setdefault(datetime.date.today().isoformat(), {})
+        r = day.setdefault(name, {"won": 0, "lost": 0, "secs": 0, "items": {}})
+        r["won"] += won
+        r["lost"] += lost
+        r["secs"] += int(secs)
+        for k, v in items.items():
+            if v > 0:
+                r["items"][k] = r["items"].get(k, 0) + v
+        if len(self.days) > 400:
+            del self.days[min(self.days)]
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"days": self.days}), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            pass
+
+    def total(self, days=None):
+        """{name: record} for the last days (1 = today), or everything."""
+        first = "" if days is None else (datetime.date.today() - datetime.timedelta(days=days - 1)).isoformat()
+        out = {}
+        for d, recs in self.days.items():
+            if d >= first:
+                for name, r in recs.items():
+                    t = out.setdefault(name, {"won": 0, "lost": 0, "secs": 0, "items": {}})
+                    for k in ("won", "lost", "secs"):
+                        t[k] += r.get(k, 0)
+                    for k, v in r.get("items", {}).items():
+                        t["items"][k] = t["items"].get(k, 0) + v
+        return out
+
+
 def span(secs):
     m, s = divmod(int(secs), 60)
     return f"{m} min {s} s" if m else f"{s} s"
+
+
+def span_long(secs):
+    h, m = divmod(int(secs) // 60, 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
+class Dropped(Exception):
+    """Roblox lost the connection."""
 
 
 class FarmError(Exception):
@@ -1613,7 +1721,9 @@ class App(tk.Tk):
         self.speed = 1.0
         self.game_timer = None  # (seconds_left, read_at)
         self.set = {"timeout": 6, "buffer": 5, "speed": "Normal", "webhook": "", "user_id": "", "seen": "",
-                    "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100}
+                    "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100,
+                    "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "rejoin": True, "play": [True] * NUM_STAGES}
+        self.history, self.period, self.slots, self.farm_i, self.farm_used = History(APP_DIR / "history.json"), 0, [], 0, 0.0
         self.note, self.new_version, self.drop = "", None, None
         self.load_settings()
 
@@ -1685,8 +1795,65 @@ class App(tk.Tk):
                 v = None
             if v and v != self.new_version:
                 self.new_version = v
-                self.log(f"Update {v} is ready. Close the app and open it again to get it.")
-                self.discord.send(f"Update {v} is ready", "Close Alex Macros and open it again to get it.", Discord.GOLD)
+                self.log(f"Update {v} is ready. Press the message in the app to restart on it.")
+                self.discord.send(f"Update {v} is ready", "Press the update message in the app. It restarts on the new version.", Discord.GOLD)
+
+    def check_update(self):
+        try:
+            v = UPDATER() if UPDATER else None
+            if v:
+                self.new_version = v
+            note = f"Update {v} is ready. Go back and press the red message." if v else f"You have the newest version, {VERSION}"
+        except Exception:
+            note = "Couldn't reach the update page. Is the internet on?"
+        self.ui(setattr, self, "note", note)
+
+    def restart(self):
+        """Close and open again. The launcher picks up the new version on the way."""
+        import sys
+        self.stop_evt.set()
+        self.save_settings()
+        if not getattr(sys, "frozen", False):
+            self.log("Close the app and open it again to get the update.")
+            return
+        try:
+            for k in [k for k in os.environ if k.startswith(("_PYI", "_MEI"))]:
+                del os.environ[k]
+            os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # the new copy unpacks itself instead of sharing this one's files
+            os.startfile(sys.executable)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"Couldn't restart ({e}). Close the app and open it again.")
+            return
+        self.after(400, self.on_close)
+
+    def make_report(self):
+        """One zip with the activity log, a picture of the game and the settings. No links, IDs or other windows."""
+        try:
+            folder = APP_DIR / "reports"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"AlexMacros_report_{datetime.datetime.now():%Y-%m-%d_%H-%M-%S}.zip"
+            safe = {k: v for k, v in self.set.items() if k not in ("webhook", "user_id")}
+            safe |= {"alerts_connected": bool(self.set["webhook"]), "version": VERSION, "screen": list(pyautogui.size())}
+            hide = re.compile(r"^\S+\s+(Open windows|Window): ")
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("activity.txt", "\n".join(ln for ln in self.lines if not hide.match(ln)))
+                z.writestr("settings.txt", json.dumps(safe, indent=1))
+                rect = self.get_rect() if IS_WIN else None
+                if rect:
+                    _, x, y, w, h = rect
+                    pic = Image.fromarray(self.shot(x, y, w, h).rgb)
+                    pic.thumbnail((1920, 1080))
+                    b = io.BytesIO()
+                    pic.save(b, "JPEG", quality=88)
+                    z.writestr("game.jpg", b.getvalue())
+            for old in sorted(folder.glob("AlexMacros_report_*.zip"))[:-5]:
+                old.unlink(missing_ok=True)
+            note = "Saved. Drop the newest file into a ticket."
+            if IS_WIN:
+                os.startfile(str(folder))
+        except Exception as e:  # noqa: BLE001
+            note = f"Couldn't make it: {e}"
+        self.ui(setattr, self, "note", note)
 
     # ------------------------------------------------------------------- window
     def borderless(self):
@@ -1821,10 +1988,12 @@ class App(tk.Tk):
         self.text(d, UW / 2, 467, head, 37, CREAM, "f_num")
         self.text(d, UW / 2, 496, sub, 15.5, SOFT)
         if self.new_version:
-            self.text(d, UW / 2, 594, f"Update {self.new_version} is ready. Close and reopen the app.", 12.5, GOLD)
+            d.rounded_rectangle([84 * S, 585 * S, 336 * S, 606 * S], radius=10 * S, fill=(208, 31, 45, 255 if self.hot == "update" else 215))
+            self.text(d, UW / 2, 595, f"Update {self.new_version} is ready. Press to restart", 12.5, CREAM, shadow=False)
         else:
             self.text(d, UW / 2, 594, "F8 stops it anytime" if self.running() else "Keep Roblox open and uncovered", 12.5, SOFT)
-        self.hits = {"go": (54, 513, 366, 583), "close": (380, 8, 412, 40), "min": (346, 8, 378, 40)}
+        self.hits = {"update": (84, 584, 336, 607)} if self.new_version else {}
+        self.hits |= {"go": (54, 513, 366, 583), "close": (380, 8, 412, 40), "min": (346, 8, 378, 40)}
         for n, x in (("close", 396), ("min", 362)):
             if self.hot == n:
                 d.ellipse([(x - 14) * S, 10 * S, (x + 14) * S, 38 * S], fill=(255, 255, 255, 40))
@@ -1836,26 +2005,27 @@ class App(tk.Tk):
         d.rounded_rectangle([72 * S, 13 * S, 152 * S, 35 * S], radius=11 * S, fill=(88, 101, 242, 255 if self.hot == "server" else 190))
         self.put_icon(im, "chat", 86, 24.4, .56)
         self.text(d, 122, 24, "Discord", 12.5, CREAM, shadow=False)
-        for n, lab, x in (("farm", "Side farm", 58), ("gear", "Settings", 134), ("bell", "Alerts", 210), ("help", "How to", 286), ("log", "Activity", 362)):
+        for n, lab, x in (("farm", "Side farm", 41), ("stats", "Stats", 108.6), ("gear", "Settings", 176.2), ("bell", "Alerts", 243.8), ("help", "How to", 311.4),
+                          ("log", "Activity", 379)):
             hot = self.hot == n
             on = n == "farm" and self.set["farm_on"]
-            d.rounded_rectangle([(x - 34) * S, 614 * S, (x + 34) * S, 664 * S], radius=16 * S,
+            d.rounded_rectangle([(x - 31) * S, 614 * S, (x + 31) * S, 664 * S], radius=16 * S,
                                 fill=(208, 31, 45, 210 if hot else 170) if on else (255, 255, 255, 34 if hot else 14))
             self.put_icon(im, n, x, 632, .74, 1 if hot else .85)
             self.text(d, x, 652, lab, 12, CREAM if hot or on else SOFT, shadow=False)
-            self.hits[n] = (x - 34, 614, x + 34, 664)
+            self.hits[n] = (x - 31, 614, x + 31, 664)
         self.hud = self.finish(im)
 
     # ------------------------------------------------------------- slide-up pages
     HELP = [("Open Roblox", "Stand in the lobby or open the Challenge screen, with AutoPlay switched on."),
             ("Press START", "It opens the Half-Hourly challenges and plays every one that still has a reward."),
-            ("Leave it", "When all 5 are done it waits for the timer, or plays your Side farm, then starts the new ones."),
+            ("Leave it", "When they are done it waits for the timer, or plays your Side farm, then starts the new ones."),
             ("Stop", "Press F8, or push the mouse into a corner of the main screen."),
-            ("Good to know", "Keep the game window uncovered and the PC awake. Any window size works.")]
+            ("Good to know", "Keep the game window uncovered. The PC stays awake by itself. Any window size works.")]
 
     def make_sheet(self):
         S, hot = self.S, self.hot
-        key = (self.page, hot, tuple(self.set.items()), len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running())
+        key = (self.page, hot, json.dumps(self.set), self.period, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running())
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -1871,7 +2041,7 @@ class App(tk.Tk):
         if hot == "back":
             d.ellipse([18 * S, 40 * S, 54 * S, 76 * S], fill=(31, 62, 79, 255))
         self.put_icon(im, "back", 35, 58, .8)
-        self.text(d, 66, 58, {"gear": "Settings", "help": "How to", "log": "Activity", "bell": "Discord alerts", "farm": "Side farm", "news": f"Update {VERSION}"}[self.page], 25, CREAM, "f_num", "lm")
+        self.text(d, 66, 58, {"gear": "Settings", "help": "How to", "log": "Activity", "bell": "Discord alerts", "farm": "Side farm", "stats": "Stats", "news": f"Update {VERSION}"}[self.page], 25, CREAM, "f_num", "lm")
 
         def button(name, x0, y0, x1, y1, label, on=False):
             fill = (208, 31, 45, 255) if on else ((52, 88, 106, 255) if hot == name else (31, 62, 79, 255))
@@ -1880,19 +2050,32 @@ class App(tk.Tk):
             H[name] = (x0, y0, x1, y1)
 
         if self.page == "gear":
-            for k, lab, note, y, unit in (("timeout", "Longest match", "Give up on a match after this", 116, "min"),
-                                          ("buffer", "Wait after reset", "Pause before the new challenges", 178, "sec")):
-                self.text(d, 28, y, lab, 17, CREAM, anchor="lm", shadow=False)
-                self.text(d, 28, y + 20, note, 12.5, SOFT, anchor="lm", shadow=False)
-                button(k + "-", 254, y - 10, 290, y + 26, "–")
-                self.text(d, 322, y + 8, f"{self.set[k]} {unit}", 16, GOLD, shadow=False)
-                button(k + "+", 356, y - 10, 392, y + 26, "+")
-            self.text(d, 28, 244, "Click speed", 17, CREAM, anchor="lm", shadow=False)
+            for k, lab, y, unit in (("timeout", "Longest match", 104, "min"), ("buffer", "Wait after reset", 146, "sec")):
+                self.text(d, 28, y, lab, 16, CREAM, anchor="lm", shadow=False)
+                button(k + "-", 254, y - 17, 290, y + 17, "–")
+                self.text(d, 323, y, f"{self.set[k]} {unit}", 15.5, GOLD, shadow=False)
+                button(k + "+", 356, y - 17, 392, y + 17, "+")
+            self.text(d, 28, 188, "Click speed", 16, CREAM, anchor="lm", shadow=False)
             for i, n in enumerate(SPEEDS):
-                button("sp" + n, 28 + i * 123, 262, 28 + i * 123 + 118, 300, n, self.set["speed"] == n)
-            self.text(d, 28, 344, "Something not working?", 17, CREAM, anchor="lm", shadow=False)
-            button("scan", 28, 364, 206, 404, "Check my screen")
-            button("folder", 214, 364, 392, 404, "Open pictures")
+                button("sp" + n, 140 + i * 85.5, 171, 140 + i * 85.5 + 81, 205, n, self.set["speed"] == n)
+            self.text(d, 28, 230, "Challenges", 16, CREAM, anchor="lm", shadow=False)
+            for i in range(NUM_STAGES):
+                button(f"ch#{i}", 140 + i * 51.6, 213, 140 + i * 51.6 + 45.6, 247, str(i + 1), self.set["play"][i])
+            on = self.set["rejoin"]
+            self.text(d, 28, 266, "Rejoin by itself", 16, CREAM, anchor="lm", shadow=False)
+            self.text(d, 28, 284, "When Roblox disconnects you", 12, SOFT, anchor="lm", shadow=False)
+            d.rounded_rectangle([336 * S, 258 * S, 392 * S, 286 * S], radius=14 * S, fill=(208, 31, 45, 255) if on else (52, 78, 94, 255))
+            x = 378 if on else 350
+            d.ellipse([(x - 11) * S, 261 * S, (x + 11) * S, 283 * S], fill=CREAM + (255,))
+            H["rejoin"] = (300, 254, 396, 290)
+            self.text(d, 28, 322, "Something not working?", 16, CREAM, anchor="lm", shadow=False)
+            button("scan", 28, 340, 206, 376, "Check my screen")
+            button("report", 214, 340, 392, 376, "Make a report")
+            button("folder", 28, 384, 206, 420, "Open pictures")
+            button("check", 214, 384, 392, 420, "Check for updates")
+            self.text(d, 28, 444, self.note or "A report has your log and a picture of the game.", 13, GOLD if self.note else SOFT, anchor="lm", shadow=False)
+        elif self.page == "stats":
+            self.stats_page(d, button)
         elif self.page == "farm":
             self.farm_page(d, H, button)
         elif self.page == "bell":
@@ -1959,6 +2142,47 @@ class App(tk.Tk):
         self.sheet_hits = {k: (a, b + 200, c, e + 200) for k, (a, b, c, e) in H.items()}
         self.sheet = self.finish(im)
 
+    PERIODS = [("Today", 1), ("7 days", 7), ("All time", None)]
+
+    def stats_page(self, d, button):
+        S = self.S
+        for i, (lab, _) in enumerate(self.PERIODS):
+            button(f"per{i}", 156 + i * 80, 43, 156 + i * 80 + 76, 73, lab, self.period == i)
+        recs = self.history.total(self.PERIODS[self.period][1])
+        if not recs:
+            for i, ln in enumerate(("Nothing here yet.", "Your earnings show up after each half-hourly set", "and each time the side farm finishes.")):
+                self.text(d, UW / 2, 210 + i * 22, ln, 15 if i else 18, SOFT if i else CREAM, shadow=False)
+            return
+        items = {}
+        for r in recs.values():
+            for k, v in r["items"].items():
+                items[k] = items.get(k, 0) + v
+        boxes = [("Gold", items.get("Gold", 0)), ("Gems", items.get("Gems", 0)), ("Trait rerolls", items.get("Trait Crystals", 0)),
+                 ("Stars", sum(v for k, v in items.items() if k.endswith("Star")))]
+        for i, (lab, v) in enumerate(boxes):
+            x = 28 + i % 2 * 186
+            y = 88 + i // 2 * 62
+            d.rounded_rectangle([x * S, y * S, (x + 178) * S, (y + 54) * S], radius=13 * S, fill=(15, 45, 61, 255))
+            self.text(d, x + 14, y + 21, f"{v:,}", 22, GOLD, "f_num", "lm", False)
+            self.text(d, x + 14, y + 41, lab, 12, SOFT, anchor="lm", shadow=False)
+        half = recs.get("", {"won": 0, "lost": 0, "secs": 0})
+        farms = [(n, r) for n, r in recs.items() if n]
+        fw, fl = sum(r["won"] for _, r in farms), sum(r["lost"] for _, r in farms)
+        for y, lab, w, lo in ((228, "Half-hourly challenges", half["won"], half["lost"]), (250, "Side farm", fw, fl)):
+            self.text(d, 28, y, lab, 14, CREAM, anchor="lm", shadow=False)
+            self.text(d, 392, y, f"{w:,} won" + (f", {lo:,} lost" if lo else ""), 14, SOFT, anchor="rm", shadow=False)
+        self.text(d, 28, 284, "Best farms", 17, CREAM, "f_num", "lm", False)
+        self.text(d, 392, 285, "gold per hour", 12, SOFT, anchor="rm", shadow=False)
+        rate = sorted(((r["items"].get("Gold", 0) * 3600 / r["secs"], n, r) for n, r in farms if r["secs"] >= 120), key=lambda q: -q[0])
+        for i, (g, n, r) in enumerate(rate[:4]):
+            y = 312 + i * 38
+            self.text(d, 28, y, n.split(": ", 1)[-1], 13.5, CREAM, anchor="lm", shadow=False)
+            self.text(d, 392, y, f"{g:,.0f}", 16, GOLD, "f_num", "rm", False)
+            self.text(d, 28, y + 16, f"{n.split(':')[0]}, {r['won']} won" + (f", {r['lost']} lost" if r["lost"] else "") + f", {span_long(r['secs'])}",
+                      11.5, SOFT, anchor="lm", shadow=False)
+        if not rate:
+            self.text(d, 28, 312, "Turn on the Side farm to compare stages.", 13.5, SOFT, anchor="lm", shadow=False)
+
     TINT = [(92, 200, 110), (232, 84, 84), (178, 98, 236)]  # the game's colours for Easy, Hard, Nightmare
 
     def farm_rows(self):
@@ -1978,10 +2202,24 @@ class App(tk.Tk):
         d.ellipse([(x - 11) * S, 48 * S, (x + 11) * S, 70 * S], fill=CREAM + (255,))
         self.text(d, 326, 59, "On" if on else "Off", 14, CREAM if on else SOFT, anchor="rm", shadow=False)
         H["farm_on"] = (300, 40, 396, 78)
-        self.text(d, 28, 97, "Plays this stage while the half-hourly challenges are done.", 12.5, SOFT, anchor="lm", shadow=False)
+        used = [bool(v) or i == q["farm_slot"] for i, v in enumerate(q["farm_slots"])]
+        for i in range(3):
+            x, me = 200 + i * 30, i == q["farm_slot"]
+            if hot == f"farm_s{i}" or me:
+                d.ellipse([(x - 14) * S, 45 * S, (x + 14) * S, 73 * S], fill=(208, 31, 45, 255) if me else (52, 88, 106, 255))
+            else:
+                d.ellipse([(x - 14) * S, 45 * S, (x + 14) * S, 73 * S], fill=(31, 62, 79, 255) if used[i] else (18, 42, 57, 255))
+            self.text(d, x, 59, str(i + 1) if used[i] else "+", 15, CREAM if used[i] else SOFT, "f_num", shadow=False)
+            H[f"farm_s{i}"] = (x - 15, 42, x + 15, 76)
+        many = sum(used) > 1
+        self.text(d, 28, 97, f"Stage {q['farm_slot'] + 1} of {sum(used)}. They take turns." if many else
+                  "Plays this stage while the challenges are done. Press + for more.", 12.5, SOFT, anchor="lm", shadow=False)
+        if many:
+            self.text(d, 392, 97, "Remove", 12.5, CREAM if hot == "farm_del" else GOLD, anchor="rm", shadow=False)
+            H["farm_del"] = (336, 86, 396, 110)
         rows, box = self.farm_rows(), {}
         for i, (key, lab, opts, cur) in enumerate(rows):
-            y = 116 + i * 50
+            y = 114 + i * 47
             self.text(d, 28, y + 20, lab, 16, CREAM, anchor="lm", shadow=False)
             opened = self.drop == key
             d.rounded_rectangle([140 * S, y * S, 392 * S, (y + 40) * S], radius=12 * S,
@@ -1997,7 +2235,7 @@ class App(tk.Tk):
             H[key] = (140, y, 392, y + 40)
             box[key] = y
         # difficulty meter, like the one in the game
-        y, n = 316, METERS.index(q["farm_meter"])
+        y, n = 303, METERS.index(q["farm_meter"])
         self.text(d, 28, y + 12, "Meter", 16, CREAM, anchor="lm", shadow=False)
         self.text(d, 28, y + 31, "Enemy strength", 11.5, SOFT, anchor="lm", shadow=False)
         button("farm_meter-", 140, y + 2, 172, y + 34, "–")
@@ -2007,14 +2245,21 @@ class App(tk.Tk):
         for i in range(len(METERS)):
             d.rounded_rectangle([(180 + i * w + 1.5) * S, (y + 22) * S, (180 + (i + 1) * w - 1.5) * S, (y + 31) * S], radius=4 * S,
                                 fill=self.TINT[q["farm_diff"]] + (255,) if i <= n else (31, 62, 79, 255))
+        if many:
+            self.text(d, 28, 363, "Switch every", 16, CREAM, anchor="lm", shadow=False)
+            button("farm_every-", 140, 347, 172, 379, "–")
+            button("farm_every+", 360, 347, 392, 379, "+")
+            m = q["farm_every"]
+            self.text(d, 266, 363, f"{m} min" if m < 60 else f"{m / 60:g} hour" + ("s" if m > 60 else ""), 16, GOLD, shadow=False)
         # what will happen
-        d.rounded_rectangle([28 * S, 368 * S, 392 * S, 460 * S], radius=14 * S, fill=(15, 45, 61, 255))
-        self.text(d, 44, 388, self.farm_name(), 13.5, GOLD if on else SOFT, anchor="lm", shadow=False)
+        top = 388 if many else 358
+        d.rounded_rectangle([28 * S, top * S, 392 * S, 462 * S], radius=14 * S, fill=(15, 45, 61, 255))
+        self.text(d, 44, top + 18, self.farm_name(), 13.5, GOLD if on else SOFT, anchor="lm", shadow=False)
         tip = ("It is off. Switch it on to farm between half-hourly sets." if not on else
                "Press STOP and START to use a change you make now." if self.running() else
-               "Starts after all 5 challenges, and goes back when new ones are out. The stage has to be unlocked in your game.")
+               "Starts after the challenges and goes back when new ones are out. Pick stages you have unlocked.")
         for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:3]):
-            self.text(d, 44, 410 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
+            self.text(d, 44, top + 39 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
         if self.drop:
             self.farm_list(d, H, next(r for r in rows if r[0] == self.drop), box[self.drop])
 
@@ -2022,7 +2267,7 @@ class App(tk.Tk):
         """The open drop-down, drawn over everything else on the page."""
         S, key, opts, cur = self.S, row[0], row[2], row[3]
         for k in list(H):  # what lies under the list can't be pressed
-            if k not in ("back", "farm_on") and k != key:
+            if k not in ("back", "farm_on", "farm_s0", "farm_s1", "farm_s2") and k != key:
                 del H[k]
         grid = len(opts) > 5
         top, cell = y + 45, 46 if grid else 36
@@ -2053,6 +2298,21 @@ class App(tk.Tk):
         q = self.set
         if n == "farm_on":
             q["farm_on"], self.drop = not q["farm_on"], None
+        elif n.startswith("farm_s") and n[6:].isdigit():
+            self.save_settings()
+            i, self.drop = int(n[6:]), None
+            if not q["farm_slots"][i]:
+                i = q["farm_slots"].index(None)  # no gaps
+            q["farm_slot"] = i
+            q.update(q["farm_slots"][i] or {})  # a new one starts as a copy of the last
+        elif n == "farm_del":
+            i, self.drop = q["farm_slot"], None
+            slots = [v for k, v in enumerate(q["farm_slots"]) if v and k != i]
+            q["farm_slots"], q["farm_slot"] = (slots + [None] * 3)[:3], 0
+            q.update(slots[0])
+        elif n in ("farm_every+", "farm_every-"):
+            i = EVERY.index(q["farm_every"]) + (1 if n[-1] == "+" else -1)
+            q["farm_every"] = EVERY[max(0, min(len(EVERY) - 1, i))]
         elif n.startswith("pick"):
             i, key, self.drop = int(n[4:]), self.drop, None
             if key == "farm_mode":
@@ -2113,9 +2373,29 @@ class App(tk.Tk):
             self.on_close()
         elif n == "server":
             webbrowser.open(SERVER)
+        elif n == "update":
+            self.restart()
+        elif n.startswith("per") and n[3:].isdigit():
+            self.period = int(n[3:])
+        elif n == "rejoin":
+            self.set["rejoin"] = not self.set["rejoin"]
+            self.save_settings()
+        elif n.startswith("ch#"):
+            p, i = list(self.set["play"]), int(n[3:])
+            p[i] = not p[i]
+            self.note = "" if any(p) else "Keep at least one challenge on"
+            if any(p):
+                self.set["play"] = p
+                self.save_settings()
+        elif n == "report":
+            self.note = "Making it"
+            threading.Thread(target=self.make_report, daemon=True).start()
+        elif n == "check":
+            self.note = "Checking"
+            threading.Thread(target=self.check_update, daemon=True).start()
         elif n == "min":
             self.iconify()
-        elif n in ("gear", "help", "log", "bell", "news", "farm"):
+        elif n in ("gear", "help", "log", "bell", "news", "farm", "stats"):
             self.open_page(n)
         elif self.page == "farm" and self.page_open and n.startswith(("farm_", "pick")):
             self.farm_click(n)
@@ -2238,6 +2518,16 @@ class App(tk.Tk):
                 if 0 <= pick[0] < len(info["maps"]) and 0 <= pick[1] < info["chapters"] and 0 <= pick[2] < 3 and pick[3] in METERS:
                     self.set.update(farm_on=bool(d.get("farm_on")), farm_mode=d["farm_mode"], farm_map=pick[0], farm_ch=pick[1],
                                     farm_diff=pick[2], farm_meter=pick[3])
+            self.set["rejoin"] = bool(d.get("rejoin", True))
+            if isinstance(d.get("play"), list) and len(d["play"]) == NUM_STAGES and any(d["play"]):
+                self.set["play"] = [bool(v) for v in d["play"]]
+            if d.get("farm_every") in EVERY:
+                self.set["farm_every"] = d["farm_every"]
+            slots = d.get("farm_slots")
+            if isinstance(slots, list) and len(slots) == 3:
+                self.set["farm_slots"] = [v if self.good_slot(v) else None for v in slots]
+                if d.get("farm_slot") in (0, 1, 2):
+                    self.set["farm_slot"] = d["farm_slot"]
             hook = unlock_text(str(d.get("webhook", "")))
             if Discord.URL.match(hook):
                 self.set["webhook"] = hook
@@ -2246,7 +2536,18 @@ class App(tk.Tk):
         except Exception:
             pass
 
+    @staticmethod
+    def good_slot(v):
+        try:
+            info = STAGES[v["farm_mode"]]
+            return (set(v) == set(SLOT) and v["farm_map"] in range(len(info["maps"])) and v["farm_ch"] in range(info["chapters"])
+                    and v["farm_diff"] in range(3) and v["farm_meter"] in METERS)
+        except Exception:
+            return False
+
     def save_settings(self):
+        q = self.set
+        q["farm_slots"] = [{k: q[k] for k in SLOT} if i == q["farm_slot"] else v for i, v in enumerate(q["farm_slots"])]
         try:
             SETTINGS_FILE.write_text(json.dumps({**self.set, "webhook": lock_text(self.set["webhook"]) if self.set["webhook"] else ""}))
         except Exception:
@@ -2545,11 +2846,44 @@ class App(tk.Tk):
         t = [w for w, _, _ in ws or []]
         return "disconnected" in t and any(w in ("reconnect", "leave") for w in t)
 
+    # moved to another device, kicked by the game, same account twice, banned: going back in by itself would be wrong
+    STAY_OUT = {"264", "267", "268", "273", "600"}
+
+    def rejoin(self, fr):
+        """Press Reconnect in Roblox's Disconnected box. Returns True if it pressed it."""
+        ws = self.vis.words(fr)
+        if not self.kicked(ws):
+            return False
+        said = "".join(t for t, _, _ in ws)
+        code = re.search(r"err[o0]rc[o0]de(\d{3})", said)
+        code = code and code[1]
+        go = max(((x, y) for t, x, y in ws if self.vis.near_word(t, "reconnect", .85)), key=lambda q: q[1], default=None)  # the message can say it too
+        now = time.time()
+        self._rejoins = [t for t in getattr(self, "_rejoins", []) if now - t < 1800]
+        if not self.set["rejoin"] or not go or code in self.STAY_OUT or "kicked" in said or "banned" in said or "anotherdevice" in said:
+            self.explain_stuck(fr)
+            return False
+        if len(self._rejoins) >= 6:
+            self.trouble("Roblox keeps disconnecting you", "Check your internet. The macro tries again in a while.")
+            return False
+        wait = (0, 10, 30, 60, 120, 240)[len(self._rejoins)]
+        self._rejoins.append(now + wait)
+        if getattr(self, "_trouble", None) != "rejoin":
+            self._trouble = "rejoin"
+            self.discord.send("Roblox disconnected", "Going back in by itself." + (f" (Error {code})" if code else ""), Discord.GOLD)
+        self.log("Roblox disconnected" + (f" (error {code})" if code else "") + (f", rejoining in {wait} s" if wait else ", rejoining"))
+        self.set_state("search")
+        self.pause(wait or 1)
+        self.click(*go)
+        self.until(lambda f: not self.kicked(self.vis.words(f)), 25, 2.0)
+        self.pause(6)
+        return True
+
     def explain_stuck(self, fr):
         if getattr(self, "_screen_mode", False) or not self.get_rect():
             self.trouble("Roblox isn't open", "Open Roblox and join Anime Incursion.")
         elif self.kicked(self.vis.words(fr)):
-            self.trouble("Roblox disconnected you", "Press Reconnect, or join Anime Incursion again.")
+            self.trouble("Roblox disconnected you", "Read the message in the game, then join Anime Incursion again.")
         else:
             self.trouble("The macro can't find the Challenge screen",
                          "Go to the lobby or open Challenge Stages, and make sure nothing covers the game.")
@@ -2631,6 +2965,11 @@ class App(tk.Tk):
                 if nav:
                     self.click(*nav)
                     last_nav = time.time()
+            if self.kicked(getattr(fr, "_words", None)) and time.time() - getattr(self, "_box", 0) > 15:
+                self._box = time.time()
+                if self.rejoin(fr):
+                    t0 = time.time()  # loading the game again takes a while
+                    continue
             if not told and time.time() - t0 > 20:
                 self.log("Waiting for the Challenge Stages screen - open it in the game.")
                 self.set_state("search")
@@ -2688,7 +3027,7 @@ class App(tk.Tk):
                 end = "ended"
                 break
             if self.kicked(getattr(fr, "_words", None)):
-                self.explain_stuck(fr)
+                self._dropped = True  # doesn't count as a try
                 return False
             self.pause(1.5)
 
@@ -2726,6 +3065,7 @@ class App(tk.Tk):
         self.tally = Tally()
         if not (t.wins or t.lost or t.unread):
             return
+        self.history.add("", t.wins, t.lost, time.time() - t.t0, t.items)
         done = sum(1 for q in tabs if q.cleared)
         self.sets += 1
         self.total.add(t.items)
@@ -2741,7 +3081,7 @@ class App(tk.Tk):
         fields = t.fields()
         if self.sets > 1:
             fields.append((f"Since you pressed START ({self.sets} sets)", self.total.line(), False))
-        good = done == len(tabs)
+        good = all(q.cleared or not self.set["play"][i % NUM_STAGES] for i, q in enumerate(tabs))
         self.log(f"Set finished: {done} of {len(tabs)} done. Earned: {t.line()}")
         self.discord.send("Half-hourly challenges finished" if good else f"Half-hourly set over, {len(tabs) - done} not cleared",
                           "\n".join(text), Discord.GREEN if good else Discord.GOLD, fields)
@@ -2799,8 +3139,17 @@ class App(tk.Tk):
             self.pause(1)
 
     # ------------------------------------------------------------------- side farm
-    def farm_name(self, short=False):
-        q = self.set
+    def job(self):
+        """The stage the side farm is on."""
+        return self.slots[self.farm_i % len(self.slots)]
+
+    def turn_over(self, t0):
+        """Several stages: is it the next one's turn? Not worth it just before the reset."""
+        left = self.timer_left()
+        return len(self.slots) > 1 and self.farm_used + time.time() - t0 >= self.set["farm_every"] * 60 and (left is None or left > 240)
+
+    def farm_name(self, short=False, q=None):
+        q = q or self.set
         t = f"{STAGES[q['farm_mode']]['maps'][q['farm_map']]}, chapter {q['farm_ch'] + 1}"
         return t if short else f"{q['farm_mode']}: {t}, {DIFFS[q['farm_diff']]} {q['farm_meter']}%"
 
@@ -2822,6 +3171,8 @@ class App(tk.Tk):
         while time.time() - t0 < limit:
             fr = self.frame()
             at = self.vis.place(fr)
+            if at is None and self.kicked(self.vis.words(fr)):
+                raise Dropped()
             if at == mode:
                 return True
             if at in ("challenge", "Story", "Legend"):
@@ -2850,18 +3201,21 @@ class App(tk.Tk):
 
     def pick_stage(self):
         """Choose map, chapter, difficulty and meter, and look again until the game shows exactly that."""
-        q, info = self.set, STAGES[self.set["farm_mode"]]
+        q = self.job()
+        info = STAGES[q["farm_mode"]]
         want = (q["farm_map"], q["farm_ch"], q["farm_diff"], q["farm_meter"])
         for _ in range(14):
             fr = self.frame()
             m = self.vis.stage_menu(fr, info["maps"])
             if not m:
+                if self.kicked(self.vis.words(fr)):
+                    raise Dropped()
                 self.pause(1.0)
                 continue
             ch = self.vis.chapter_now(fr, m, info["chapters"])
             now = (m["map"], ch, m["diff"], m["pct"])
             if now == want:
-                self.log("Side farm: " + self.farm_name())
+                self.log("Side farm: " + self.farm_name(q=q))
                 return True
             if m["map"] != want[0]:
                 self.click(*m["maps"][want[0]])
@@ -2995,18 +3349,19 @@ class App(tk.Tk):
         """Play the chosen stage until the half-hourly challenges come back. Returns False if it couldn't."""
         self.set_state("farm")
         self.set_screen("Opening it")
-        self.log("Side farm: opening " + self.farm_name())
+        job = self.job()
+        self.log("Side farm: opening " + self.farm_name(q=job))
         tally, base, last, t0 = Tally(), None, None, time.time()
-        fails = 0
+        fails, switch = 0, False
 
         def start():
-            if not self.open_stages(self.set["farm_mode"]):
+            if not self.open_stages(job["farm_mode"]):
                 raise FarmError("couldn't open the stage menu")
             if not self.pick_stage():
                 raise FarmError("couldn't pick that stage. It may still be locked in your game")
             if not self.enter_stage():
                 raise FarmError("couldn't start that stage. It may still be locked in your game")
-            self.set_screen(self.farm_name(True))
+            self.set_screen(self.farm_name(True, job))
 
         try:
             start()
@@ -3036,6 +3391,9 @@ class App(tk.Tk):
                     left = self.timer_left()
                     if left is not None and left < 45:
                         break
+                    if self.turn_over(t0):
+                        switch = True
+                        break
                     start()
                     began, checked = time.time(), False
                     continue
@@ -3045,13 +3403,13 @@ class App(tk.Tk):
                         base = last = self.read_session()
                 if getattr(fr, "_words", None):
                     if self.kicked(fr._words):
-                        self.explain_stuck(fr)
-                        return True
+                        raise Dropped()
                     if time.time() - began > 40 and self.vis.place(fr) in ("lobby", "Story", "Legend", "modes"):
                         start()
                         began, checked = time.time(), False
-                if self.reset_due():
-                    self.log("Side farm: new half-hourly challenges are out, finishing up")
+                switch = switch or (not self.reset_due() and self.turn_over(t0))
+                if self.reset_due() or switch:
+                    self.log("Side farm: " + ("next stage's turn, finishing up" if switch else "new half-hourly challenges are out, finishing up"))
                     self.match_over_soon(min(150, self.timeout))
                     if not self.button(self.frame(), "choose", every=0):
                         last = None if ended else self.read_session()
@@ -3059,11 +3417,28 @@ class App(tk.Tk):
                         break
                     continue
                 self.pause(3)
+        except (Stopped, pyautogui.FailSafeException):
+            if tally.wins or tally.lost:
+                self.history.add(self.farm_name(q=job), tally.wins, tally.lost, time.time() - t0, tally.items)
+            raise
+        except Dropped:
+            self.log("Side farm: the connection was lost")
         except FarmError as e:
-            self._farm_broken = True
-            self.trouble("Side farm stopped", f"It {e}. Half-hourly challenges carry on as normal. "
-                         "To use the side farm again, change it, then press STOP and START.")
+            if len(self.slots) > 1:
+                self.trouble(f"Side farm skipped {self.farm_name(True, job)}", f"It {e}. The other stages carry on.")
+                self.slots.remove(job)
+                self.farm_i, switch = self.farm_i % len(self.slots), None  # None: the next one is already up
+                self.farm_used = 0.0
+            else:
+                self._farm_broken = True
+                self.trouble("Side farm stopped", f"It {e}. Half-hourly challenges carry on as normal. "
+                             "To use the side farm again, change it, then press STOP and START.")
             self._trouble = None
+        spent = time.time() - t0
+        if switch:
+            self.farm_i, self.farm_used = (self.farm_i + 1) % len(self.slots), 0.0
+        elif switch is False:
+            self.farm_used += spent
         if last and last is not base:  # numbers from the game's own Stage panel (Auto Retry)
             same = bool(base) and (last["played"] or 0) >= (base["played"] or 0)  # else the game started a new session
             old = base if same else {"won": 0, "lost": 0, "items": {}}
@@ -3073,10 +3448,11 @@ class App(tk.Tk):
             if tally.wins and not tally.items:
                 tally.unread += 1
         if tally.wins or tally.lost or tally.items:
+            self.history.add(self.farm_name(q=job), tally.wins, tally.lost, spent, tally.items)
             self.log(f"Side farm: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
-            self.discord.send("Side farm finished", f"{self.farm_name()}\nWon **{tally.wins}**"
-                              + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(time.time() - t0)}\n"
-                              + "Going back to the half-hourly challenges.", Discord.GREEN, tally.fields())
+            self.discord.send("Side farm finished", f"{self.farm_name(q=job)}\nWon **{tally.wins}**"
+                              + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(spent)}\n"
+                              + (f"Next: {self.farm_name(q=self.job())}" if switch else "Going back to the half-hourly challenges."), Discord.GREEN, tally.fields())
         return not getattr(self, "_farm_broken", False)
 
     FIXES = {"Choose Stage": "Press Choose Stage in the game yourself, then press START again.",
@@ -3087,7 +3463,12 @@ class App(tk.Tk):
         self._screen_mode = False
         self._trouble = None
         self._farm_broken = False
+        self._rejoins, self._box = [], 0
+        play = list(self.set["play"])
+        self.slots = [dict(v) for v in self.set["farm_slots"] if v] or [{k: self.set[k] for k in SLOT}]
+        self.farm_i, self.farm_used = 0, 0.0
         self.tally, self.total, self.sets = Tally(), Tally(), 0
+        self.awake(True)
         self.discord.send("Macro started", "You get a message here when the half-hourly challenges are done.")
         try:
             rect = self.need_rect()
@@ -3110,7 +3491,7 @@ class App(tk.Tk):
                 misreads = 0
                 self.set_stars(tabs)
                 self.set_timer(self.vis.read_timer(fr, title))
-                todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3]
+                todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3 and play[i % NUM_STAGES]]
                 if not todo:
                     self.set_finished(tabs)
                     left = self.timer_left()
@@ -3130,7 +3511,10 @@ class App(tk.Tk):
                     continue
                 i = todo[0]
                 attempts[i] = attempts.get(i, 0) + 1
+                self._dropped = False
                 self.play(i, tabs[i])
+                if self._dropped:
+                    attempts[i] -= 1
                 self.wait_challenge()
                 self.pause(1.0)
         except Stopped:
@@ -3147,7 +3531,20 @@ class App(tk.Tk):
                     fix = text
             self.trouble(msg, fix, True)
         finally:
+            self.awake(False)
+            t = self.tally
+            if t.wins or t.lost:  # stopped halfway through a set
+                self.history.add("", t.wins, t.lost, time.time() - t.t0, t.items)
             self.ui(self.finished)
+
+    @staticmethod
+    def awake(on):
+        """Keep the PC and its screen from sleeping while the macro runs."""
+        if IS_WIN:
+            try:
+                ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000003 if on else 0x80000000))
+            except Exception:
+                pass
 
 
 def selftest():
