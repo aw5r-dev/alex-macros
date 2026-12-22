@@ -34,9 +34,10 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.0"
+VERSION = "2.1"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.1", ["Start on your phone now opens Roblox for you. If the game is closed, it joins Anime Incursion by itself and then starts the macro."]),
     ("2.0", ["Control it from your phone. Type /phone on our Discord, paste the link in Alerts, Phone, and get buttons to start, stop, switch the side farm and see your game."]),
     ("1.9", ["Side farm can find the best stage by itself. Choose Most gold or Most gems: it reads what every map pays and your best times, then farms the winner.",
              "Losing streaks: after 2 losses in a row it lowers the meter, then the difficulty, instead of losing all night. You can switch it off in Settings."]),
@@ -78,6 +79,8 @@ SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what o
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.1": "**Start** on your phone now does everything: if Roblox is closed, it opens it, joins Anime Incursion and starts the macro. "
+           "Your PC has to be on and unlocked, with the app open. New here? Type **/phone** to link your phone.",
     "2.0": "You can now **control the app from your phone**. Type **/phone** here to get your own private channel with buttons: start, stop, change the side farm, and see a picture of your game. "
            "Link it in the app under **Alerts > Phone**.",
     "1.9": "The Side farm now **finds the best stage for you**. Choose **Most gold** or **Most gems** and it looks through every map and chapter, "
@@ -249,6 +252,24 @@ def window_candidates():
 def find_roblox_hwnd():
     c = [c for c in window_candidates() if c["usable"]]
     return c[0]["hwnd"] if c else None
+
+
+GAME_LINK = "roblox://experiences/start?placeId=98761131900777"  # Anime Incursions, by its own Roblox page
+
+
+def pc_locked():
+    """On the Windows lock screen nothing can be clicked."""
+    if not IS_WIN:
+        return False
+    try:
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        h = user32.OpenInputDesktop(0, False, 0x0100)
+        if h:
+            user32.CloseDesktop(h)
+        return not h
+    except Exception:
+        return False
 
 
 def desktop_rect():
@@ -1630,7 +1651,7 @@ class Phone:
         farm = "Off" if not q["farm_on"] else {"gold": "Most gold", "gems": "Most gems"}.get(q["farm_aim"]) or a.farm_name()
         if busy and a.aim != "mine" and a._auto:
             farm += f"\n{a.farm_name(q=a._auto)}"
-        return {"title": "\u26ab The app is closed" if closed else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
+        return {"title": "\u26ab The app is closed" if closed else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
                 "description": "Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}",
                 "color": Discord.GREEN if busy else Discord.GOLD,
                 "fields": [{"name": "Today", "value": f"{won} won\n{day.get('Gold', 0):,} gold\n{day.get('Gems', 0):,} gems", "inline": True},
@@ -1651,6 +1672,17 @@ class Phone:
             im.save(b, "JPEG", quality=82)
             return "Here is your game.", b.getvalue()
         if what in ("start", "stop"):
+            if what == "stop" and a.opening:
+                a.opening = False
+                return "Stopped opening the game.", None
+            if what == "start" and a.opening:
+                return "It is already opening the game.", None
+            if what == "start" and pc_locked():
+                return "Your PC is on the lock screen. Unlock it first, then press Start again.", None
+            if what == "start" and not a.running() and not a.in_game(True) and not a.in_game(True):
+                threading.Thread(target=a.open_game, daemon=True).start()
+                a.log("Opening Roblox from your phone")
+                return "Opening Roblox and joining Anime Incursion. The macro starts by itself when you're in, usually within a minute or two.", None
             if a.running() == (what == "start"):
                 return f"It is already {'running' if what == 'start' else 'stopped'}.", None
             a.ui(a.toggle)
@@ -2471,6 +2503,7 @@ class App(tk.Tk):
         self.apply_look()
 
         self.discord = Discord(self.set, self.log)
+        self.opening = False
         self.phone = Phone(self)
 
         # what the window shows
@@ -2819,6 +2852,50 @@ class App(tk.Tk):
                  Image.fromarray((a * op).astype(np.uint8)))
 
     # ------------------------------------------------------------- main controls
+    def in_game(self, front=False):
+        """Is Anime Incursion on the screen, in a state the macro can work with?"""
+        try:
+            hwnd = find_roblox_hwnd() if front else None
+            if hwnd:  # it may be minimized, or behind another window
+                user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+                focus_window(hwnd)
+                time.sleep(1.2)
+            rect = self.get_rect()
+            if not rect:
+                return False
+            _, x, y, w, h = rect
+            fr = self.shot(x, y, w, h)
+            return bool(self.vis.challenge(fr)) or self.vis.place(fr) is not None
+        except Exception:
+            return False
+
+    def open_game(self, limit=330, again=110):
+        """Open Roblox straight into the game, wait until it has loaded, then start the macro."""
+        self.opening, t0, tries, good = True, time.time(), 0, 0
+        self.set_state("open")
+        try:
+            while self.opening and time.time() - t0 < limit:
+                if tries == 0 or (tries < 2 and time.time() - t0 > again and not self.get_rect()):
+                    tries += 1
+                    try:
+                        os.startfile(GAME_LINK)
+                    except Exception as e:  # noqa: BLE001
+                        self.log(f"Roblox didn't open: {e}")
+                        break
+                time.sleep(3)
+                good = good + 1 if self.in_game(True) else 0
+                if good >= 2 and self.opening:  # twice in a row, so the loading screen is really gone
+                    self.log("In the game. Starting.")
+                    self.opening = False
+                    self.ui(lambda: self.running() or self.toggle())
+                    return
+            if self.opening:
+                self.trouble("Couldn't get into the game", "Press Show the game on your phone to see where it is stuck. Roblox may need an update or a sign-in on your PC.")
+        finally:
+            self.opening = False
+            if not self.running():
+                self.ui(lambda: self.running() or setattr(self, "mode", "idle") if self.mode == "open" else None)
+
     def headline(self):
         left = self.timer_left()
         clock = None if left is None else f"{int(left) // 60}:{int(left) % 60:02d}"
@@ -2830,6 +2907,8 @@ class App(tk.Tk):
             return clock or "All done", "until new challenges" if clock else "waiting for new challenges"
         if self.mode == "search":
             return "Looking", "Open the Challenge screen in the game"
+        if self.mode == "open":
+            return "Opening Roblox", "Joining Anime Incursion"
         if self.mode == "start":
             return "Starting", "Hands off the mouse"
         if self.found is None:
