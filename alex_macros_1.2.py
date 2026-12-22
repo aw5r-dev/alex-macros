@@ -31,9 +31,10 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "1.1"
+VERSION = "1.2"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("1.2", ["Discord totals now name every reward, including new ones the game adds."]),
     ("1.1", ["Updates by itself: close the app, open it again, and you have the newest version.",
              "Discord messages: after each set you get your gems, gold, rerolls, stars and everything else, added up.",
              "If something goes wrong, Discord pings you and says how to fix it.",
@@ -458,7 +459,7 @@ class Vision:
                 return x, y
         return None
 
-    ITEMS = ["Gems", "Gold", "XP", "Pass XP", "Trait Crystals", "Soul Reaper Badge", "Dimple", "Meat",
+    ITEMS = ["Gems", "Gold", "XP", "Pass XP", "Trait Crystals", "Soul Reaper Badge", "Arrancar Symbol", "Dimple", "Meat",
              "Red Star", "Orange Star", "Yellow Star", "Green Star", "Cyan Star", "Blue Star", "Purple Star",
              "Pink Star", "White Star", "Black Star", "Rainbow Star", "Gold Star"]
 
@@ -511,16 +512,20 @@ class Vision:
             top = self._tile_top(col, x0, size, area)
             if top is None:
                 continue
-            cell = lambda u0, v0, u1, v1: fr.rgb[max(0, int(top + v0 * size)):int(top + v1 * size),  # noqa: E731,B023
-                                                 max(0, int(x0 + u0 * size)):int(x0 + u1 * size)]     # noqa: B023
             tile = fr.rgb[int(top):int(top + size) + 1, max(0, int(x0)):int(x0 + size) + 1]
             amount = self.draw_amount(tile)
             name, sure = self.draw_name(tile)
-            if sure < .8:  # not one of the rewards this app knows: read whatever it says
-                t, conf = self._line(cell(-.02, .82, .985, .965))
-                name = self.item_name(t, conf) or (name if sure > .76 else "Other items")
+            if sure < .84:  # maybe a reward this app doesn't know yet
+                new, how = self.new_name(tile)
+                if new and how > .84 and (new in self.ITEMS or difflib.SequenceMatcher(None, new, name or "").ratio() < .7):
+                    name, sure = new, how
+                    if new not in self.ITEMS:
+                        self.ITEMS.append(new)
+                if sure < .7:
+                    name = "Other items"
             if name:
-                out[name] = max(out.get(name, -1), amount if amount is not None else -1)
+                n = amount if amount is not None else -1
+                out[name] = n + max(0, out.get(name, 0)) if name == "Other items" and n > 0 else max(out.get(name, -1), n)
         return out, tuple(area)
 
     # The game writes with a font this app also has, so it can draw a guess and compare it with the picture.
@@ -587,19 +592,19 @@ class Vision:
             return None
         return n if n > 0 else None
 
-    def draw_name(self, tile):
+    def draw_name(self, tile, names=None):
         blur = 200 / tile.shape[0]
         g = cv2.resize(tile, (200, 200), interpolation=cv2.INTER_CUBIC if blur > 1 else cv2.INTER_AREA).min(axis=2)[158:197]
         best, scores = (None, -1.0), {}
-        for n in self.ITEMS:
-            for px in ((22, 23, 24) if len(n) < 16 else (20, 21, 22)):
+        for n in names or self.ITEMS:
+            for px in ((22, 23, 24) if len(n) < 13 else range(16, 25)):
                 t, _ = self._glyphs(n, px, blur)
                 w = min(t.shape[1] + 14, 200)
                 v = self._like(g[:, 200 - w:], t)[0] if t.shape[1] <= 200 else -1
                 scores[n] = max(v, scores.get(n, -1.0))
                 if v > best[1]:
                     best = (n, v)
-        if best[0] == "XP" and scores["Pass XP"] > best[1] - .12:  # "Pass XP" also contains "XP"
+        if best[0] == "XP" and scores.get("Pass XP", -1)  > best[1] - .12:  # "Pass XP" also contains "XP"
             best = ("Pass XP", scores["Pass XP"])
         return best
 
@@ -624,19 +629,25 @@ class Vision:
                 best = (v, t)
         return None if best is None else area[1] + best[1]
 
-    def item_name(self, t, sure=1.0):
-        k = re.sub(r"[^a-z]", "", t.lower())
-        if len(k) < 2:
-            return None
+    def new_name(self, tile):
+        """Read a name, then draw it in the game's font and see whether it looks the same. Returns (name, likeness)."""
+        n, tries = tile.shape[0], set()
+        for a, b in ((.8, .975), (.82, .965), (.78, .99)):
+            c = tile[int(a * n):int(b * n)]
+            white = np.clip((c.min(axis=2).astype(int) - 110) * 2, 0, 255).astype(np.uint8)
+            for pic in (c, np.repeat(white[..., None], 3, 2)):
+                t = self._line(pic)[0]
+                t = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"[^A-Za-z' ]", "", t))
+                t = " ".join(w[:1].upper() + w[1:] for w in t.split())
+                if len(t) >= 3:
+                    tries.add(t)
         known = {re.sub(r"[^a-z]", "", n.lower()): n for n in self.ITEMS}
-        if k in known:
-            return known[k]
-        near = difflib.get_close_matches(k, known, 1, .72 if len(k) > 3 else .85)
-        if near:
-            return known[near[0]]
-        if len(k) < 4 or sure < .9:  # a reward this app doesn't know yet: only trust a clear reading
-            return None
-        return re.sub(r"\s+", " ", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"[^A-Za-z' ]", "", t))).strip().title()
+        same = [known[k] for k in (re.sub(r"[^a-z]", "", t.lower()) for t in tries) if k in known]
+        if same:  # both ways of reading agree on a reward this app knows
+            name, how = self.draw_name(tile, sorted(set(same)))
+            if how > .7:
+                return name, 1.0
+        return self.draw_name(tile, sorted(tries)) if tries else (None, -1.0)
 
     def score(self, fr, name):
         """Best match score for a picture, ignoring any threshold (for diagnostics)."""
