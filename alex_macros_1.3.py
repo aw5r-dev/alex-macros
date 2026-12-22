@@ -31,9 +31,11 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "1.2"
+VERSION = "1.3"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("1.3", ["Safer updates: the app only runs updates signed by Alex.",
+             "Your Discord link is locked to your Windows account."]),
     ("1.2", ["Discord totals now name every reward, including new ones the game adds."]),
     ("1.1", ["Updates by itself: close the app, open it again, and you have the newest version.",
              "Discord messages: after each set you get your gems, gold, rerolls, stars and everything else, added up.",
@@ -873,6 +875,46 @@ NUM_STAGES = 5
 SPEEDS = {"Fast": 0.6, "Normal": 1.0, "Slow": 1.7}
 CREAM, SOFT, GOLD = (255, 246, 226), (170, 202, 212), (255, 205, 104)
 UW, UH = 420, 680  # the window is designed at this size, then scaled to the monitor
+
+
+class _BLOB(ctypes.Structure):
+    _fields_ = [("n", ctypes.c_ulong), ("p", ctypes.POINTER(ctypes.c_char))]
+
+
+def _windows_lock(data, lock):
+    """Windows' own protection: only this Windows account on this PC can open it again. None if that fails."""
+    try:
+        crypt, kernel = ctypes.windll.crypt32, ctypes.windll.kernel32
+        fn = crypt.CryptProtectData if lock else crypt.CryptUnprotectData
+        fn.argtypes = [ctypes.POINTER(_BLOB), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                       ctypes.c_ulong, ctypes.POINTER(_BLOB)]
+        fn.restype = ctypes.c_int
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        buf = ctypes.create_string_buffer(data, len(data))
+        a, b = _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), _BLOB()
+        if not fn(ctypes.byref(a), None, None, None, None, 1, ctypes.byref(b)):
+            return None
+        out = ctypes.string_at(b.p, b.n)
+        kernel.LocalFree(ctypes.cast(b.p, ctypes.c_void_p))
+        return out
+    except Exception:
+        return None
+
+
+def lock_text(t):
+    c = _windows_lock(t.encode(), True)
+    if c and _windows_lock(c, False) == t.encode():  # only trust it if it opens again
+        return "locked:" + base64.b64encode(c).decode()
+    return t
+
+
+def unlock_text(t):
+    if not t.startswith("locked:"):
+        return t
+    try:
+        return (_windows_lock(base64.b64decode(t[7:]), False) or b"").decode()
+    except Exception:
+        return ""
 
 
 class Discord:
@@ -1794,8 +1836,9 @@ class App(tk.Tk):
             if d.get("speed") in SPEEDS:
                 self.set["speed"] = d["speed"]
             self.set["seen"] = str(d.get("seen", ""))
-            if Discord.URL.match(str(d.get("webhook", ""))):
-                self.set["webhook"] = d["webhook"]
+            hook = unlock_text(str(d.get("webhook", "")))
+            if Discord.URL.match(hook):
+                self.set["webhook"] = hook
             if Discord.USER.match(str(d.get("user_id", ""))):
                 self.set["user_id"] = d["user_id"]
         except Exception:
@@ -1803,7 +1846,7 @@ class App(tk.Tk):
 
     def save_settings(self):
         try:
-            SETTINGS_FILE.write_text(json.dumps(self.set))
+            SETTINGS_FILE.write_text(json.dumps({**self.set, "webhook": lock_text(self.set["webhook"]) if self.set["webhook"] else ""}))
         except Exception:
             pass
 
