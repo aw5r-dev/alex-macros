@@ -34,9 +34,12 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.1"
+VERSION = "2.2"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.2", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
+             "START opens Roblox by itself when it is closed.",
+             "It closes the Welcome back and What's New pages that covered the lobby after joining."]),
     ("2.1", ["Start on your phone now opens Roblox for you. If the game is closed, it joins Anime Incursion by itself and then starts the macro."]),
     ("2.0", ["Control it from your phone. Type /phone on our Discord, paste the link in Alerts, Phone, and get buttons to start, stop, switch the side farm and see your game."]),
     ("1.9", ["Side farm can find the best stage by itself. Choose Most gold or Most gems: it reads what every map pays and your best times, then farms the winner.",
@@ -79,6 +82,8 @@ SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what o
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.2": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
+           "**START** also opens Roblox by itself when it's closed. New here? Type **/phone** to link your phone.",
     "2.1": "**Start** on your phone now does everything: if Roblox is closed, it opens it, joins Anime Incursion and starts the macro. "
            "Your PC has to be on and unlocked, with the app open. New here? Type **/phone** to link your phone.",
     "2.0": "You can now **control the app from your phone**. Type **/phone** here to get your own private channel with buttons: start, stop, change the side farm, and see a picture of your game. "
@@ -598,12 +603,25 @@ class Vision:
     def near_word(t, want, cut=.78):
         return t == want or (abs(len(t) - len(want)) <= 3 and difflib.SequenceMatcher(None, t, want).ratio() >= cut)
 
+    def popup(self, fr):
+        """What the game shows over the lobby after joining: (name, where to click) or None."""
+        ws = self.words(fr)
+        for t, x, y in ws:
+            if self.near_word(t, "stayinlobby", .85):  # "Welcome back! You left ... Go back to it?"
+                return "Welcome back", (x, y)
+        for t, x, y in ws:
+            if self.near_word(t, "showonlogin", .85) and y < fr.oy + .2 * fr.h:  # the What's New page: its X is on the right of this switch
+                return "What's New", (min(x + .349 * fr.h, fr.ox + fr.w - .03 * fr.h), y - .002 * fr.h)
+        return None
+
     def place(self, fr):
         """Which screen is this? challenge / Story / Legend / modes / party / end / panel / match / lobby / None"""
         if self.challenge(fr):
             return "challenge"
         ws = [w for w, _, _ in self.words(fr)]
         has = lambda *q: all(any(self.near_word(w, k) for w in ws) for k in q)  # noqa: E731
+        if self.popup(fr):
+            return "popup"
         if has("chapters") and (has("createroom") or has("difficultymeter")):
             if has("storystages"):
                 return "Story"
@@ -1612,13 +1630,63 @@ class Phone:
 
     def __init__(self, app):
         self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
+        self.notes, self.steps, self.pic, self.last = queue.Queue(40), [], False, None
         self.wake = threading.Event()
         threading.Thread(target=self._work, daemon=True).start()
 
     def link(self):
         return self.app.set.get("phone") or ""
 
-    def call(self, method, body=None, picture=None, timeout=12):
+    BUTTONS = [{"type": 1, "components": [{"type": 2, "style": 3, "label": "Start", "emoji": {"name": "\u25b6\ufe0f"}, "custom_id": "phone:start"},
+                                          {"type": 2, "style": 4, "label": "Stop", "emoji": {"name": "\u23f9\ufe0f"}, "custom_id": "phone:stop"},
+                                          {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"}]},
+               {"type": 1, "components": [{"type": 3, "custom_id": "phone:farm", "placeholder": "Side farm", "options": [
+                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("off", "Off"))]}]}]
+
+    def note(self, text, loud=False, picture=None):
+        try:
+            self.notes.put_nowait((text, loud, picture, datetime.datetime.now().strftime("%H:%M")))
+        except queue.Full:
+            pass
+        self.wake.set()
+
+    def post(self, text, loud, picture, at):
+        """A step becomes a new message at the bottom of the channel, and the buttons move there with it."""
+        a, old = self.app, self.link()
+        base, mid = old.split("/messages/")
+        self.steps = (self.steps + [f"`{at}` {text}"])[-10:]
+        self.pic = bool(picture)
+        uid = a.set.get("phone_uid") if loud else ""
+        body = {"content": f"<@{uid}> {text}" if uid else "", "embeds": [self.card()], "components": self.BUTTONS,
+                "allowed_mentions": {"users": [uid]} if uid else {"parse": []}, "flags": 0 if uid else 4096}
+        if picture:
+            body["attachments"] = [{"id": 0, "filename": "game.jpg"}]
+        new = self.call("POST", body, picture, url=base + "?wait=true&with_components=true", whole=True)["id"]
+        a.set["phone"], before, self.last = f"{base}/messages/{new}", self.last, (text, at, self.pic)
+        self.told, self.at = self.sign(), time.time()
+        try:  # was a button pressed on the old message in the meantime?
+            said, age = self.call("GET", url=old)
+            m = self.WISH.search(said)
+            if m and m[2] != self.seen and age <= 25:
+                self.answer(m, said, old)
+            keep = a.set.setdefault("phone_old", [])
+            if before:  # stays as a line in the history, without buttons
+                e = {"description": f"`{before[1]}` {before[0]}", "color": Discord.GOLD}
+                if before[2]:
+                    e["image"] = {"url": "attachment://game.jpg"}
+                self.call("PATCH", {"embeds": [e], "components": [], **({} if m else {"content": ""})}, url=old + "?with_components=true")
+                keep.append(mid)
+            else:
+                self.call("DELETE", url=old)
+            while len(keep) > 10:
+                self.call("DELETE", url=f"{base}/messages/{keep.pop(0)}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+        finally:
+            a.ui(a.save_settings)
+
+    def call(self, method, body=None, picture=None, timeout=12, url=None, whole=False):
         """One request about our message. Returns (its content, how many seconds ago the message was changed)."""
         data, head = None, {"User-Agent": f"AlexMacros/{VERSION}"}
         if body is not None:
@@ -1629,8 +1697,10 @@ class Phone:
                         + f'\r\n--{cut}\r\nContent-Disposition: form-data; name="files[0]"; filename="game.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
                         + picture + f"\r\n--{cut}--\r\n".encode())
                 head["Content-Type"] = f"multipart/form-data; boundary={cut}"
-        with urllib.request.urlopen(urllib.request.Request(self.link(), data, head, method=method), timeout=timeout) as r:
-            d, now = json.loads(r.read()), r.headers.get("Date")
+        with urllib.request.urlopen(urllib.request.Request(url or self.link(), data, head, method=method), timeout=timeout) as r:
+            d, now = json.loads(r.read() or b"{}"), r.headers.get("Date")
+        if whole:
+            return d
         try:  # both times come from Discord, so a wrong clock on this PC doesn't matter
             old = parsedate_to_datetime(now).timestamp() - datetime.datetime.fromisoformat(d["edited_timestamp"]).timestamp()
         except Exception:
@@ -1652,7 +1722,8 @@ class Phone:
         if busy and a.aim != "mine" and a._auto:
             farm += f"\n{a.farm_name(q=a._auto)}"
         return {"title": "\u26ab The app is closed" if closed else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
-                "description": "Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}",
+                "description": ("Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}") + ("\n\n" + "\n".join(self.steps) if self.steps else ""),
+                **({"image": {"url": "attachment://game.jpg"}} if self.pic else {}),
                 "color": Discord.GREEN if busy else Discord.GOLD,
                 "fields": [{"name": "Today", "value": f"{won} won\n{day.get('Gold', 0):,} gold\n{day.get('Gems', 0):,} gems", "inline": True},
                            {"name": "Side farm", "value": farm, "inline": True}],
@@ -1662,15 +1733,10 @@ class Phone:
         """Returns (answer for the phone, picture or None)."""
         a = self.app
         if what == "pic":
-            hwnd = find_roblox_hwnd() if IS_WIN else None
-            if IS_WIN and not hwnd:
-                return "Roblox isn't open, or it is minimized.", None
-            x, y, w, h = client_rect(hwnd) if hwnd else desktop_rect()
-            im = grab_screen(x, y, w, h)
-            im.thumbnail((1280, 1280))
-            b = io.BytesIO()
-            im.save(b, "JPEG", quality=82)
-            return "Here is your game.", b.getvalue()
+            if IS_WIN and not a.get_rect():
+                return "Roblox isn't open, or it is minimized. Press Start to open it.", None
+            pic = a.game_photo()
+            return ("Here is your game." if pic else "Couldn't take a picture right now."), pic
         if what in ("start", "stop"):
             if what == "stop" and a.opening:
                 a.opening = False
@@ -1680,9 +1746,10 @@ class Phone:
             if what == "start" and pc_locked():
                 return "Your PC is on the lock screen. Unlock it first, then press Start again.", None
             if what == "start" and not a.running() and not a.in_game(True) and not a.in_game(True):
+                a.opening = True
                 threading.Thread(target=a.open_game, daemon=True).start()
                 a.log("Opening Roblox from your phone")
-                return "Opening Roblox and joining Anime Incursion. The macro starts by itself when you're in, usually within a minute or two.", None
+                return "Opening the game. Every step shows up here.", None
             if a.running() == (what == "start"):
                 return f"It is already {'running' if what == 'start' else 'stopped'}.", None
             a.ui(a.toggle)
@@ -1730,21 +1797,34 @@ class Phone:
             if old > 25:  # pressed while the app was closed
                 self.call("PATCH", {"content": "", "embeds": [self.card()]})
                 return
-            try:
-                answer, pic = self.do(m[1])
-            except Exception as e:  # noqa: BLE001
-                answer, pic = f"That didn't work: {e}", None
-            card = self.card()
-            body = {"content": answer, "embeds": [card], "attachments": []}
-            if pic:
-                card["image"], body["attachments"] = {"url": "attachment://game.jpg"}, [{"id": 0, "filename": "game.jpg"}]
-            self.call("PATCH", body, pic)
-            self.told, self.at = self.sign(), time.time()
-            return
+            return self.answer(m, said, self.link())
+        while not self.notes.empty():
+            self.post(*self.notes.get_nowait())
+            return self.wake.set()
         now = self.sign()
         if time.time() - self.at > 300 or (now != self.told and time.time() - self.at > 12):
-            self.call("PATCH", {"embeds": [self.card()], "attachments": []})
+            self.call("PATCH", {"embeds": [self.card()]})
             self.told, self.at = now, time.time()
+
+    def answer(self, m, said, where):
+        """Do what was pressed and write the answer into the message with that button."""
+        self.seen = m[2]
+        who = re.search(r"<@(\d{17,20})>", said)
+        if who and self.app.set.get("phone_uid") != who[1]:
+            self.app.set["phone_uid"] = who[1]
+            self.app.ui(self.app.save_settings)
+        try:
+            text, pic = self.do(m[1])
+        except Exception as e:  # noqa: BLE001
+            text, pic = f"That didn't work: {e}", None
+        if pic:
+            self.pic = True
+        card = self.card()
+        body = {"content": text, "embeds": [card]}
+        if pic:
+            body["attachments"] = [{"id": 0, "filename": "game.jpg"}]
+        self.call("PATCH", body, pic, url=where)
+        self.told, self.at = self.sign(), time.time()
 
     def sign(self):
         """What has to change before the message is written again: not every second of a countdown."""
@@ -1754,7 +1834,7 @@ class Phone:
     def bye(self):
         if self.link() and self.ok:
             try:
-                self.call("PATCH", {"embeds": [self.card(True)], "attachments": []}, timeout=2.5)
+                self.call("PATCH", {"embeds": [self.card(True)]}, timeout=2.5)
             except Exception:
                 pass
 
@@ -2492,7 +2572,7 @@ class App(tk.Tk):
         self.game_timer = None  # (seconds_left, read_at)
         self.set = {"timeout": 6, "buffer": 5, "speed": "Auto", "webhook": "", "user_id": "", "seen": "",
                     "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100,
-                    "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "phone": "", "rejoin": True, "play": [True] * NUM_STAGES,
+                    "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "phone": "", "phone_uid": "", "phone_old": [], "rejoin": True, "play": [True] * NUM_STAGES,
                     "look": "auto", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {}}
         self.small, self.small_key, self.tab, self.btab, self.thumbs, self.look = None, None, 0, 0, {}, {}
         self.resp, self.pics, self._moved_at, self._ours = None, [], 0.0, 0.0
@@ -2673,7 +2753,7 @@ class App(tk.Tk):
             folder = APP_DIR / "reports"
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"AlexMacros_report_{datetime.datetime.now():%Y-%m-%d_%H-%M-%S}.zip"
-            safe = {k: v for k, v in self.set.items() if k not in ("webhook", "user_id", "phone")}
+            safe = {k: v for k, v in self.set.items() if k not in ("webhook", "user_id", "phone", "phone_uid", "phone_old")}
             safe |= {"alerts_connected": bool(self.set["webhook"]), "phone_linked": bool(self.set["phone"]), "version": VERSION, "screen": list(pyautogui.size())}
             hide = re.compile(r"^\S+\s+(Open windows|Window): ")
             with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -2756,7 +2836,7 @@ class App(tk.Tk):
         self.make_hud()
         if self.page:
             self.make_sheet()
-        running = self.running()
+        running = self.running() or self.opening
         orn = ["on" if i == self.current else "done" if self.done[i] else "idle" for i in range(NUM_STAGES)]
         buf = self.scene.paint(dt, orn, running, self.hot, self.press, self.hud,
                                self.sheet if self.page else None, self.page_y)
@@ -2852,6 +2932,24 @@ class App(tk.Tk):
                  Image.fromarray((a * op).astype(np.uint8)))
 
     # ------------------------------------------------------------- main controls
+    def game_photo(self):
+        """The game as it looks now, as a small JPEG."""
+        try:
+            rect = self.get_rect()
+            x, y, w, h = rect[1:] if rect else desktop_rect()
+            im = grab_screen(x, y, w, h)
+            im.thumbnail((1120, 1120))
+            b = io.BytesIO()
+            im.save(b, "JPEG", quality=78)
+            return b.getvalue()
+        except Exception:
+            return None
+
+    def step(self, text, loud=False, pic=True):
+        """Tell the phone what just happened, with a picture. loud: also make the phone buzz."""
+        if self.phone.link():
+            self.phone.note(text, loud, self.game_photo() if pic else None)
+
     def in_game(self, front=False):
         """Is Anime Incursion on the screen, in a state the macro can work with?"""
         try:
@@ -2869,23 +2967,31 @@ class App(tk.Tk):
         except Exception:
             return False
 
-    def open_game(self, limit=330, again=110):
+    def open_game(self, limit=420, again=200):
         """Open Roblox straight into the game, wait until it has loaded, then start the macro."""
-        self.opening, t0, tries, good = True, time.time(), 0, 0
+        self.opening, t0, tries, good, shown = True, time.time(), 0, 0, 0
         self.set_state("open")
         try:
             while self.opening and time.time() - t0 < limit:
-                if tries == 0 or (tries < 2 and time.time() - t0 > again and not self.get_rect()):
+                if tries == 0 or (tries < 2 and time.time() - t0 > again and not window_candidates()):  # nothing at all came up
                     tries += 1
                     try:
                         os.startfile(GAME_LINK)
                     except Exception as e:  # noqa: BLE001
                         self.log(f"Roblox didn't open: {e}")
                         break
+                    self.step("Opening Roblox", pic=False)
                 time.sleep(3)
                 good = good + 1 if self.in_game(True) else 0
+                if not good and not shown and self.get_rect():
+                    shown = time.time()
+                    self.step("Roblox is open. Joining Anime Incursion", loud=True)
+                elif not good and shown and time.time() - shown > 60:
+                    shown = time.time()
+                    self.step(f"Still loading, {int(time.time() - t0) // 60} min so far")
                 if good >= 2 and self.opening:  # twice in a row, so the loading screen is really gone
                     self.log("In the game. Starting.")
+                    self.step("You're in Anime Incursion. Starting the macro", loud=True)
                     self.opening = False
                     self.ui(lambda: self.running() or self.toggle())
                     return
@@ -2921,7 +3027,7 @@ class App(tk.Tk):
 
     def make_hud(self):
         head, sub = self.headline()
-        key = (head, sub, self.hot, self.running(), self.page_open, self.new_version, self.set["farm_on"])
+        key = (head, sub, self.hot, self.running() or self.opening, self.page_open, self.new_version, self.set["farm_on"])
         if key == self.hud_key:
             return
         self.hud_key = key
@@ -2934,7 +3040,7 @@ class App(tk.Tk):
             d.rounded_rectangle([84 * S, 585 * S, 336 * S, 606 * S], radius=10 * S, fill=(*ACC, 255 if self.hot == "update" else 215))
             self.text(d, UW / 2, 595, f"Update {self.new_version} is ready. Press to restart", 12.5, CREAM, shadow=False)
         else:
-            self.text(d, UW / 2, 594, "F8 stops it anytime" if self.running() else "Keep Roblox open and uncovered", 12.5, SOFT)
+            self.text(d, UW / 2, 594, "F8 stops it anytime" if self.running() else "Press STOP to cancel" if self.opening else "Keep Roblox open and uncovered", 12.5, SOFT)
         self.hits = {"update": (84, 584, 336, 607)} if self.new_version else {}
         self.hits |= {"go": (54, 513, 366, 583), "close": (380, 8, 412, 40), "min": (346, 8, 378, 40)}
         for n, x in (("close", 396), ("min", 362)):
@@ -3556,7 +3662,14 @@ class App(tk.Tk):
                 self.drop = None
             return
         if n == "go":
-            self.toggle()
+            if self.opening:
+                self.opening = False
+            elif IS_WIN and not self.running() and not window_candidates():  # Roblox is closed: open it first
+                self.log("Roblox is closed. Opening it")
+                self.opening = True
+                threading.Thread(target=self.open_game, daemon=True).start()
+            else:
+                self.toggle()
         elif n == "big":
             self.grow()
         elif n == "close":
@@ -3666,6 +3779,7 @@ class App(tk.Tk):
             t = t.strip("`<> \n")
             if Phone.URL.match(t):
                 self.set["phone"], self.phone.ok, self.phone.told, self.phone.at, self.note = t, None, None, 0.0, ""
+                self.set["phone_old"], self.phone.steps, self.phone.last, self.phone.pic = [], [], None, False
                 self.phone.wake.set()
             else:
                 self.note = "That isn't a phone link. Type /phone first."
@@ -3768,6 +3882,8 @@ class App(tk.Tk):
             link = unlock_text(str(d.get("phone", "")))
             if Phone.URL.match(link):
                 self.set["phone"] = link
+                self.set["phone_uid"] = str(d.get("phone_uid", "")) if Discord.USER.match(str(d.get("phone_uid", ""))) else ""
+                self.set["phone_old"] = [str(v) for v in d.get("phone_old") or [] if str(v).isdigit()][-12:]
             if Discord.USER.match(str(d.get("user_id", ""))):
                 self.set["user_id"] = d["user_id"]
         except Exception:
@@ -4211,6 +4327,7 @@ class App(tk.Tk):
         self.log(title + ". " + fix)
         if getattr(self, "_trouble", None) != title:
             self._trouble = title
+            self.step(f"\u26a0\ufe0f {title}. {fix}", loud=True)
             self.chime("bad")
             self.discord.send(title, "**What to do:** " + fix + ("\n\nThe macro has stopped." if stopped else
                               "\n\nThe macro is still on and carries on by itself after that."), Discord.RED, ping=True)
@@ -4219,6 +4336,7 @@ class App(tk.Tk):
         if getattr(self, "_trouble", None):
             self._trouble = None
             self.log("Working again")
+            self.step("Working again")
             self.discord.send("Working again", "The macro found the game and carried on.")
 
     @staticmethod
@@ -4229,6 +4347,16 @@ class App(tk.Tk):
 
     # moved to another device, kicked by the game, same account twice, banned: going back in by itself would be wrong
     STAY_OUT = {"264", "267", "268", "273", "600"}
+
+    def close_popup(self, fr):
+        """Close what the game puts over the lobby after joining."""
+        p = self.vis.popup(fr)
+        if not p:
+            return False
+        self.log(f"Closing the {p[0]} page")
+        self.click(*p[1])
+        self.pause(1.5)
+        return True
 
     def rejoin(self, fr):
         """Press Reconnect in Roblox's Disconnected box. Returns True if it pressed it."""
@@ -4252,6 +4380,7 @@ class App(tk.Tk):
         if getattr(self, "_trouble", None) != "rejoin":
             self._trouble = "rejoin"
             self.discord.send("Roblox disconnected", "Going back in by itself." + (f" (Error {code})" if code else ""), Discord.GOLD)
+        self.step("Roblox disconnected. Going back in", loud=True)
         self.log("Roblox disconnected" + (f" (error {code})" if code else "") + (f", rejoining in {wait} s" if wait else ", rejoining"))
         self.set_state("search")
         self.pause(wait or 1)
@@ -4361,10 +4490,14 @@ class App(tk.Tk):
                 nav = self.button(fr, "challenges")
                 if nav:
                     self.log("Opening Challenges")
+                    self.step("Opening the half-hourly challenges")
                 else:
                     nav = self.button(fr, "play")
                     if nav:
                         self.log("In the lobby, opening Play")
+                if getattr(fr, "_words", None) and self.close_popup(fr):
+                    last_nav, t0 = time.time() - 2.5, time.time()
+                    continue
                 if not nav and getattr(fr, "_words", None) and self.vis.place(fr) in ("Story", "Legend"):
                     ws = self.vis.words(fr)
                     raid = [y for t, x, y in ws if self.vis.near_word(t, "raid", .75)]
@@ -4427,6 +4560,7 @@ class App(tk.Tk):
                 self.pause(0.5)
         self.set_screen("Match in progress")
         self.log(f"Challenge {i + 1}: match started, waiting for the end...")
+        self.step(f"Challenge {i + 1} started")
 
         t0 = time.time()
         end, looked, autos = None, 0, 0
@@ -4460,6 +4594,7 @@ class App(tk.Tk):
             won = bool(self.vis.find(fr, "victory", 0.85)) or any(t == "victory" for t, _, _ in self.vis.words(fr))
             self.set_screen("Victory!" if won else "Match over")
             self.log(f"Challenge {i + 1}: {'Victory!' if won else 'match over (not a win)'}")
+            self.step(f"Challenge {i + 1} {'won' if won else 'lost'}")
         else:
             self.log(f"Challenge {i + 1}: timed out waiting, looking for Choose Stage")
         self.pause(1.5)  # let the rewards panel finish moving
@@ -4508,6 +4643,7 @@ class App(tk.Tk):
             fields.append((f"Since you pressed START ({self.sets} sets)", self.total.line(), False))
         good = all(q.cleared or not self.set["play"][i % NUM_STAGES] for i, q in enumerate(tabs))
         self.log(f"Set finished: {done} of {len(tabs)} done. Earned: {t.line()}")
+        self.step(f"Challenges finished, {done} of {len(tabs)} done. Earned: {t.line()}", loud=True)
         self.discord.send("Half-hourly challenges finished" if good else f"Half-hourly set over, {len(tabs) - done} not cleared",
                           "\n".join(text), Discord.GREEN if good else Discord.GOLD, fields, picture=self.wins_picture())
         self.chime("done")
@@ -4669,6 +4805,7 @@ class App(tk.Tk):
     def scout(self):
         """Go through both stage menus and write down what every stage pays and how fast it was beaten."""
         self.log("Looking at every stage to find the best one. This takes a minute or two.")
+        self.step("Looking at every stage to find the best one")
         rows, n, t0, level = [], 0, time.time(), 2
         for mode in STAGES:
             if not self.open_stages(mode):
@@ -4773,6 +4910,8 @@ class App(tk.Tk):
                 self.tap(fr, "story" if mode == "Story" else "legendstages")
             elif at == "lobby":
                 self.click(*self.vis.read_button(fr, "play"))
+            elif at == "popup":
+                self.close_popup(fr)
             elif at == "end":
                 self.press_choose_stage(self.vis.read_button(fr, "choose"))
             elif at == "panel":
@@ -4988,6 +5127,7 @@ class App(tk.Tk):
 
         try:
             start()
+            self.step("Side farm started: " + self.farm_name(q=job))
             self.all_good()
             began = time.time()
             checked = ended = False
@@ -5089,6 +5229,7 @@ class App(tk.Tk):
         if tally.wins or tally.lost or tally.items:
             self.count(self.farm_name(q=job), tally.wins, tally.lost, spent, tally.items)
             self.log(f"Side farm: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
+            self.step(f"Side farm finished: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
             self.discord.send("Side farm finished", f"{self.farm_name(q=job)}\nWon **{tally.wins}**"
                               + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(spent)}\n"
                               + (f"Next: {self.farm_name(q=self.job())}" if switch else "It kept losing, so it goes on with something easier." if eased else
@@ -5120,6 +5261,7 @@ class App(tk.Tk):
             self._maps_seen = False
             focus_window(rect[0])
             self.pause(1.5)
+            self.step("The macro is running", loud=True)
             attempts = {}
             misreads = 0
             while True:
@@ -5167,6 +5309,7 @@ class App(tk.Tk):
                 self.pause(1.0)
         except Stopped:
             self.log("Macro stopped.")
+            self.step("The macro stopped")
             self.discord.send("Macro stopped", "You stopped it.", Discord.GOLD)
         except pyautogui.FailSafeException:
             self.trouble("Stopped because the mouse touched a screen corner",
