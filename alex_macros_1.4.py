@@ -31,9 +31,12 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "1.3"
+VERSION = "1.4"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("1.4", ["New: Side farm. While the half-hourly challenges are done, it plays a Story or Legend stage you pick.",
+             "Choose the map, chapter, difficulty and meter. It goes back when new challenges are out.",
+             "Discord tells you what the side farm won and earned."]),
     ("1.3", ["Safer updates: the app only runs updates signed by Alex.",
              "Your Discord link is locked to your Windows account."]),
     ("1.2", ["Discord totals now name every reward, including new ones the game adds."]),
@@ -42,6 +45,11 @@ CHANGES = [
              "If something goes wrong, Discord pings you and says how to fix it.",
              "Choose Stage is now found on 1080p and other screen sizes."]),
 ]
+# what the side farm can play (the game's own menus)
+STAGES = {"Story": {"maps": ["Hidden Leaf Village", "Syrup Village", "Soul Society"], "chapters": 10},
+          "Legend": {"maps": ["Hidden Leaf Village", "Enies Lobby", "Hueco Mundo"], "chapters": 3}}
+DIFFS = ["Easy", "Hard", "Nightmare"]
+METERS = list(range(75, 251, 25))
 UPDATER = None  # set by the launcher: tells whether a newer version is waiting
 START_NOTES = []  # set by the launcher: what the update check found
 WORKS = None  # set by the launcher: call it once the window is up
@@ -430,7 +438,7 @@ class Vision:
         """Every piece of text on the picture as (letters only, screen x, screen y). Slower than pictures, but it
         does not care how big the game draws its menus."""
         if getattr(fr, "_words", None) is None:
-            fr._words = []
+            fr._words, fr._boxes = [], []
             ocr = get_ocr()
             if ocr:
                 k = min(1.0, 1080.0 / fr.h)
@@ -444,7 +452,231 @@ class Vision:
                     if t:
                         xs, ys = [q[0] for q in r[0]], [q[1] for q in r[0]]
                         fr._words.append((t, fr.ox + sum(xs) / len(xs) / k, fr.oy + sum(ys) / len(ys) / k))
+                        fr._boxes.append((t, fr.ox + min(xs) / k, fr.ox + max(xs) / k, fr.oy + sum(ys) / len(ys) / k))
         return fr._words
+
+    def words_in(self, fr, x0, y0, x1, y1, width=900):
+        """Text in one part of the picture (given in shares of its width and height), enlarged if it is small."""
+        a = fr.rgb[int(y0 * fr.h):int(y1 * fr.h), int(x0 * fr.w):int(x1 * fr.w)]
+        ocr = get_ocr()
+        if not ocr or min(a.shape[:2]) < 8:
+            return []
+        k = width / a.shape[1]
+        try:
+            res, _ = ocr(cv2.resize(a, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC))
+        except Exception:
+            return []
+        out = []
+        for r in res or []:
+            t = re.sub(r"[^a-z0-9]", "", r[1].lower())
+            if t:
+                xs, ys = [q[0] for q in r[0]], [q[1] for q in r[0]]
+                out.append((t, fr.ox + int(x0 * fr.w) + sum(xs) / len(xs) / k, fr.oy + int(y0 * fr.h) + sum(ys) / len(ys) / k))
+        return out
+
+    # ---------------------------------------------------------- Story and Legend menus
+    @staticmethod
+    def near_word(t, want, cut=.78):
+        return t == want or (abs(len(t) - len(want)) <= 3 and difflib.SequenceMatcher(None, t, want).ratio() >= cut)
+
+    def place(self, fr):
+        """Which screen is this? challenge / Story / Legend / modes / party / end / panel / match / lobby / None"""
+        if self.challenge(fr):
+            return "challenge"
+        ws = [w for w, _, _ in self.words(fr)]
+        has = lambda *q: all(any(self.near_word(w, k) for w in ws) for k in q)  # noqa: E731
+        if has("chapters") and (has("createroom") or has("difficultymeter")):
+            if has("storystages"):
+                return "Story"
+            if has("legendstages"):
+                return "Legend"
+            if has("challengestages"):
+                return "challenge"
+        if has("leaveparty"):
+            return "party"
+        if has("choosestage"):
+            return "end"
+        if has("tournament", "challenges"):
+            return "modes"
+        if has("thissession") or has("stageboss") or has("close", "team", "ultimate"):
+            return "panel"
+        if has("team", "ultimate"):
+            return "match"
+        if self.read_button(fr, "play"):
+            return "lobby"
+        return None
+
+    def stage_menu(self, fr, maps):
+        """Where everything is on the Story / Legend menu and what is selected now. None if it isn't readable."""
+        self.words(fr)
+        bx = fr._boxes
+        one = lambda k: next((b for b in bx if self.near_word(b[0], k, .84)), None)  # noqa: E731
+        chap, diff, meter = one("chapters"), one("difficulty"), one("difficultymeter")
+        if not (chap and diff and meter):
+            return None
+        keys = [re.sub(r"[^a-z]", "", m.lower()) for m in maps]
+        cards, panel = {}, None
+        for t, a, b, y in bx:
+            for i, k in enumerate(keys):
+                if self.near_word(t, k, .84):
+                    if y < chap[3]:
+                        cards[i] = (a, b, y)
+                    elif y < diff[3]:
+                        panel = i
+        if len(cards) < 2:
+            return None
+        lo, hi = min(cards), max(cards)
+        cp = (cards[hi][0] - cards[lo][0]) / (hi - lo)     # distance between two map cards: the ruler for this menu
+        left = cards[lo][0] - lo * cp
+        v = meter[3] - diff[3]
+        if cp < 40 or v < 20:
+            return None
+        if panel is None:  # the chosen map card has a white frame
+            edge = [self._white_line(fr, left + (i + .05) * cp, left + (i + .8) * cp, chap[3] - .11 * cp, .035 * cp) for i in range(len(maps))]
+            if max(edge) > 150 and max(edge) > sorted(edge)[-2] + 30:
+                panel = int(np.argmax(edge))
+        m = {"maps": [(left + (i + .42) * cp, chap[3] - .33 * cp) for i in range(len(maps))], "map": panel, "cp": cp,
+             "row": (left, chap[3], cp),
+             "diffs": [(diff[1] + q * v, diff[3] + .355 * v) for q in (.295, .915, 1.53)],
+             "minus": (meter[1] + .112 * v, meter[3] + .16 * v), "plus": (meter[1] + 3.475 * v, meter[3] + .16 * v),
+             "pct": None, "diff": None}
+        for t, a, b, y in bx:
+            n = re.fullmatch(r"(\d{2,3})", t)
+            if n and abs(y - meter[3]) < .1 * v and meter[2] < a < meter[2] + 1.6 * v and int(n.group(1)) % 25 == 0:
+                m["pct"] = int(n.group(1))
+        for t, a, b, y in bx:
+            q = re.fullmatch(r"on([a-z]+?)(\d{2,3})\d?", t) if y > meter[3] else None
+            if q:
+                for i, k in enumerate(("easy", "hard", "nightmare")):
+                    if self.near_word(q.group(1), k, .6):
+                        m["diff"] = i
+                if m["pct"] is None and int(q.group(2)) % 25 == 0:
+                    m["pct"] = int(q.group(2))
+        if m["diff"] is None:
+            m["diff"] = self._lit_difficulty(fr, m, v)
+        return m
+
+    @staticmethod
+    def _white_line(fr, x0, x1, y, half):
+        a = fr.rgb[max(0, int(y - half - fr.oy)):int(y + half - fr.oy) + 1, max(0, int(x0 - fr.ox)):max(1, int(x1 - fr.ox))]
+        return float(np.percentile(a.min(axis=2), 30, axis=1).max()) if a.size else 0.0
+
+    @staticmethod
+    def _lit_difficulty(fr, m, v):
+        """The chosen difficulty has a coloured bar under its name."""
+        best = (60, None)
+        for i, (x, y) in enumerate(m["diffs"]):
+            x, y = int(x - fr.ox), int(y - fr.oy + .43 * v)
+            a = fr.rgb[max(0, y - int(.05 * v)):y + int(.05 * v) + 1, max(0, x - int(.1 * v)):x + int(.1 * v)].astype(int)
+            if a.size:
+                row = (a.max(axis=2) - a.min(axis=2)).mean(axis=1).max()
+                if row > best[0]:
+                    best = (row, i)
+        return best[1]
+
+    @staticmethod
+    def chapter_spots(m, count):
+        left, y, cp = m["row"]
+        if count > 5:
+            return [(left + (.087 + .298 * i) * cp, y + .172 * cp) for i in range(count)]
+        return [(left + (.42 + i) * cp, y + .172 * cp) for i in range(count)]
+
+    def chapter_now(self, fr, m, count):
+        """The chosen chapter has a white bar under it."""
+        best = (150, None)
+        cp = m["row"][2]
+        for i, (x, y) in enumerate(self.chapter_spots(m, count)):
+            x, y = int(x - fr.ox), int(y - fr.oy + .143 * cp)
+            a = fr.rgb[max(0, y - int(.025 * cp)):y + int(.025 * cp) + 1, max(0, x - int(.04 * cp)):x + int(.04 * cp)]
+            if a.size:
+                w = a.min(axis=2).mean(axis=1).max()
+                if w > best[0]:
+                    best = (w, i)
+        return best[1]
+
+    # ---------------------------------------------------------- the Stage panel inside a match
+    def draw_number(self, pic, px=(42, 45, 48, 51, 54)):
+        """A short number, drawn in the game's font and compared."""
+        if min(pic.shape[:2]) < 6:
+            return None
+        blur = 60 / pic.shape[0]
+        g = cv2.resize(pic, None, fx=blur, fy=blur, interpolation=cv2.INTER_CUBIC if blur > 1 else cv2.INTER_AREA).max(axis=2)
+        best = (-1.0, None, None, None)
+        for p in px:
+            for c in "0123456789":
+                t, _ = self._glyphs(c, p, blur)
+                r = cv2.matchTemplate(g, t, cv2.TM_CCOEFF_NORMED) if t.shape[0] <= g.shape[0] and t.shape[1] <= g.shape[1] else None
+                if r is None:
+                    continue
+                for at in zip(*np.where(r >= max(.62, r.max() - .02))):
+                    if best[0] < 0 or r[at] > best[0] + .06 or (r[at] > best[0] - .06 and at[1] < best[3][1] - 8):
+                        best = (float(r[at]), c, p, at)
+                    elif r[at] > best[0] and abs(at[1] - best[3][1]) <= 8:
+                        best = (float(r[at]), c, p, at)
+        if best[1] is None:
+            return None
+        text, p, at = best[1], best[2], best[3]
+        while len(text) < 5:
+            cut = max(0, self._glyphs(text, p, blur)[0].shape[1] - 5)
+            top = (.62, None)
+            for c in "0123456789":
+                t = self._glyphs(text + c, p, blur)[0][:, cut:]
+                v = self._like(g[max(0, at[0] - 3):at[0] + t.shape[0] + 3, max(0, at[1] + cut - 4):at[1] + cut + t.shape[1] + 4], t)[0]
+                if v > top[0]:
+                    top = (v, c)
+            if top[1] is None:
+                break
+            text += top[1]
+        return int(text)
+
+    def session(self, fr):
+        """Matches and drops of this session from the Stage panel: {played, won, lost, items} or None."""
+        self.words(fr)
+        spot = {}
+        for t, a, b, y in fr._boxes:
+            for k in ("session", "played", "won", "lost", "drops"):
+                if t == k or (k in ("session", "played", "drops") and self.near_word(t, k, .8) and t != "thissession"):
+                    spot[k] = ((a + b) / 2, y, a)
+        order = ("session", "played", "won", "lost")  # four boxes in a row, evenly spaced: any two give the rest
+        seen = [(i, spot[k]) for i, k in enumerate(order) if k in spot]
+        if len(seen) < 2:
+            return None
+        (i0, a0), (i1, a1) = seen[0], seen[-1]
+        gap = (a1[0] - a0[0]) / (i1 - i0)
+        if gap < 20 or abs(a1[1] - a0[1]) > .1 * gap:
+            return None
+        for i, k in enumerate(order):
+            spot[k] = (a0[0] + (i - i0) * gap, a0[1], 0)
+        out = {}
+        for k in ("played", "won", "lost"):
+            x, y = spot[k][0] - fr.ox, spot[k][1] - fr.oy
+            pic = fr.rgb[int(y + .035 * gap):int(y + .21 * gap), int(x - .32 * gap):int(x + .32 * gap)]
+            out[k] = self.draw_number(pic)
+        out["items"] = {}
+        if out:
+            mid = (spot["played"][0] + spot["won"][0]) / 2 - fr.ox
+            size, pitch = .455 * gap, .52 * gap
+            col = fr.rgb.max(axis=2).astype(np.float32)
+            y0 = int(spot["played"][1] - fr.oy + .441 * gap)
+            for line in range(4):
+                area = [0, int(y0), fr.w, min(fr.h, int(y0 + 1.25 * size))]
+                tiles = []
+                for n in range(8, 0, -1):
+                    xs = [mid - (n * pitch - (pitch - size)) / 2 + i * pitch for i in range(n)]
+                    tops = [self._tile_top(col, x, size, area) for x in xs]
+                    if all(t is not None for t in tops):
+                        tiles = list(zip(xs, tops))
+                        break
+                for x, top in tiles:
+                    tile = fr.rgb[int(top):int(top + size) + 1, max(0, int(x)):int(x + size) + 1]
+                    name, _ = self.tile_name(tile)
+                    n = self.draw_amount(tile)
+                    if name and n:
+                        out["items"][name] = out["items"].get(name, 0) + n
+                if not tiles:
+                    break
+                y0 = min(t for _, t in tiles) + pitch - .1 * size
+        return out
 
     # word on the button, and other words that must be on the same screen
     BUTTONS = {"choose": ("choosestage", ()), "create": ("createroom", ()), "start": ("start", ("leaveparty",)),
@@ -461,7 +693,7 @@ class Vision:
                 return x, y
         return None
 
-    ITEMS = ["Gems", "Gold", "XP", "Pass XP", "Trait Crystals", "Soul Reaper Badge", "Arrancar Symbol", "Dimple", "Meat",
+    ITEMS = ["Gems", "Gold", "XP", "Pass XP", "Trait Crystals", "Soul Reaper Badge", "Arrancar Symbol", "Dimple", "Meat", "Eyepatch", "Ramen", "Straw Hat", "Stat Cubes", "Stat Lock", "Stat Locks",
              "Red Star", "Orange Star", "Yellow Star", "Green Star", "Cyan Star", "Blue Star", "Purple Star",
              "Pink Star", "White Star", "Black Star", "Rainbow Star", "Gold Star"]
 
@@ -516,15 +748,7 @@ class Vision:
                 continue
             tile = fr.rgb[int(top):int(top + size) + 1, max(0, int(x0)):int(x0 + size) + 1]
             amount = self.draw_amount(tile)
-            name, sure = self.draw_name(tile)
-            if sure < .84:  # maybe a reward this app doesn't know yet
-                new, how = self.new_name(tile)
-                if new and how > .84 and (new in self.ITEMS or difflib.SequenceMatcher(None, new, name or "").ratio() < .7):
-                    name, sure = new, how
-                    if new not in self.ITEMS:
-                        self.ITEMS.append(new)
-                if sure < .7:
-                    name = "Other items"
+            name, _ = self.tile_name(tile)
             if name:
                 n = amount if amount is not None else -1
                 out[name] = n + max(0, out.get(name, 0)) if name == "Other items" and n > 0 else max(out.get(name, -1), n)
@@ -573,20 +797,37 @@ class Vision:
         v, text, px, at = best
         if v < .6:
             return None
-        while len(text) < 8:
-            w0 = self._glyphs(text, px, blur)[0].shape[1]
-            top = (-1.0, None)
-            for c in "0123456789,.KM":
-                t, _ = self._glyphs(text + c, px, blur)
-                cut = max(0, w0 - 5)
-                last = t[:, cut:]
-                y0, x0 = 6 + at[1], 6 + at[0] + cut
-                s = self._like(g[max(0, y0 - 2):y0 + t.shape[0] + 2, max(0, x0 - 3):x0 + last.shape[1] + 3], last)[0]
-                if s > top[0]:
-                    top = (s, c)
-            if top[0] < .62:
+        # how bright the writing is: a stripe in the background is not a digit
+        t0 = self._glyphs(text, px, blur)[0]
+        spot = g[6 + at[1]:6 + at[1] + t0.shape[0], 6 + at[0]:6 + at[0] + t0.shape[1]]
+        ink = float(spot[t0 > 190].mean()) if (t0 > 190).any() else 160.0
+        drift = 0
+        while len(text) < 9:
+            cut = max(0, self._glyphs(text, px, blur)[0].shape[1] - 5)
+
+            def best_of(options):
+                top = (-1.0, None, 0)
+                for c in options:
+                    last = self._glyphs(text + c, px, blur)[0][:, cut:]  # noqa: B023
+                    y0, x0 = max(0, 6 + at[1] - 2), max(0, 6 + at[0] + cut + drift - 3)  # noqa: B023
+                    v, where = self._like(g[y0:y0 + last.shape[0] + 4, x0:x0 + last.shape[1] + 6], last)
+                    if v > top[0]:
+                        y, x = y0 + where[1], x0 + where[0]
+                        core = last > 190
+                        lit = float(g[y:y + last.shape[0], x:x + last.shape[1]][core].mean()) if core.any() else ink
+                        if lit > .72 * ink or c in ",.":
+                            top = (v, c, where[0] - 3)
+                return top
+
+            one = best_of("0123456789,.KM")
+            if one[0] < .64:
+                two = best_of([p + q for p in ",." for q in "0123456789"])
+                if two[0] > .56:
+                    one = two
+            if one[0] < (.64 if len(one[1] or "") < 2 else .56):
                 break
-            text += top[1]
+            text += one[1]
+            drift += max(-1, min(1, one[2]))
         m = re.match(r"^([\d,]*\.?\d*)([KM]?)", text[1:])
         try:
             n = int(float(m.group(1).replace(",", "")) * {"K": 1e3, "M": 1e6}.get(m.group(2), 1))
@@ -596,10 +837,10 @@ class Vision:
 
     def draw_name(self, tile, names=None):
         blur = 200 / tile.shape[0]
-        g = cv2.resize(tile, (200, 200), interpolation=cv2.INTER_CUBIC if blur > 1 else cv2.INTER_AREA).min(axis=2)[158:197]
+        g = cv2.resize(tile, (200, 200), interpolation=cv2.INTER_CUBIC if blur > 1 else cv2.INTER_AREA).min(axis=2)[152:198]
         best, scores = (None, -1.0), {}
         for n in names or self.ITEMS:
-            for px in ((22, 23, 24) if len(n) < 13 else range(16, 25)):
+            for px in (range(22, 31) if len(n) < 13 else range(16, 29)):
                 t, _ = self._glyphs(n, px, blur)
                 w = min(t.shape[1] + 14, 200)
                 v = self._like(g[:, 200 - w:], t)[0] if t.shape[1] <= 200 else -1
@@ -620,6 +861,8 @@ class Vision:
         if rows.shape[0] < size * .9:
             return None
         lit = np.percentile(rows, 15, axis=1)  # a frame line is bright all the way across
+        if size < 80:  # small screens: the frame line can fall between two rows
+            lit = np.maximum(lit, np.maximum(np.roll(lit, 1), np.roll(lit, -1)))
         best = None
         for t in range(0, int(rows.shape[0] - .9 * size)):
             lo = int(t + .93 * size)
@@ -630,6 +873,18 @@ class Vision:
             if v > 120 and (best is None or v > best[0] + 6):
                 best = (v, t)
         return None if best is None else area[1] + best[1]
+
+    def tile_name(self, tile):
+        name, sure = self.draw_name(tile)
+        if sure < .84 and tile.shape[0] >= 64:  # maybe a reward this app doesn't know yet
+            new, how = self.new_name(tile)
+            if new and how > .84 and (new in self.ITEMS or difflib.SequenceMatcher(None, new, name or "").ratio() < .7):
+                name, sure = new, how
+                if new not in self.ITEMS:
+                    self.ITEMS.append(new)
+        if sure < .72:
+            name = "Other items"
+        return ("Pass XP" if name == "Pass Points" else name), sure
 
     def new_name(self, tile):
         """Read a name, then draw it in the game's font and see whether it looks the same. Returns (name, likeness)."""
@@ -862,6 +1117,7 @@ ASSETS = {
     'lights': {'bulbs': [[205.2, 265.4, '#ff4b3e', 1.7], [214.8, 265.4, '#ffd25a', 1.7], [201.5, 275.3, '#5fe08c', 1.7], [210.0, 277.3, '#6fd3ff', 1.7], [218.5, 275.3, '#ff8f3a', 1.7], [198.0, 285.6, '#ff8f3a', 1.7], [206.0, 287.7, '#ff4b3e', 1.7], [214.0, 287.7, '#ffd25a', 1.7], [222.0, 285.6, '#5fe08c', 1.7], [194.7, 296.1, '#ffd25a', 1.7], [202.3, 298.1, '#5fe08c', 1.7], [210.0, 298.8, '#6fd3ff', 1.7], [217.7, 298.1, '#ff8f3a', 1.7], [225.3, 296.1, '#ff4b3e', 1.7], [191.3, 306.6, '#6fd3ff', 1.7], [198.8, 308.4, '#ff8f3a', 1.7], [206.3, 309.4, '#ff4b3e', 1.7], [213.7, 309.4, '#ffd25a', 1.7], [221.2, 308.4, '#5fe08c', 1.7], [228.7, 306.6, '#6fd3ff', 1.7], [188.1, 317.2, '#ff4b3e', 1.7], [195.4, 318.8, '#ffd25a', 1.7], [202.7, 319.9, '#5fe08c', 1.7], [210.0, 320.3, '#6fd3ff', 1.7], [217.3, 319.9, '#ff8f3a', 1.7], [224.6, 318.8, '#ff4b3e', 1.7], [231.9, 317.2, '#ffd25a', 1.7], [184.8, 327.9, '#5fe08c', 1.7], [192.0, 329.3, '#6fd3ff', 1.7], [199.2, 330.4, '#ff8f3a', 1.7], [206.4, 331.0, '#ff4b3e', 1.7], [213.6, 331.0, '#ffd25a', 1.7], [220.8, 330.4, '#5fe08c', 1.7], [228.0, 329.3, '#6fd3ff', 1.7], [235.2, 327.9, '#ff8f3a', 1.7], [99.0, 233.0, '#ff4b3e', 1.9], [112.9, 236.2, '#ffd25a', 1.9], [126.8, 238.8, '#5fe08c', 1.9], [140.6, 240.6, '#6fd3ff', 1.9], [154.5, 241.2, '#ff8f3a', 1.9], [168.4, 240.6, '#ff4b3e', 1.9], [182.2, 238.8, '#ffd25a', 1.9], [196.1, 236.2, '#5fe08c', 1.9], [210.0, 233.0, '#6fd3ff', 1.9], [210.0, 233.0, '#ff4b3e', 1.9], [223.9, 236.2, '#ffd25a', 1.9], [237.8, 238.8, '#5fe08c', 1.9], [251.6, 240.6, '#6fd3ff', 1.9], [265.5, 241.2, '#ff8f3a', 1.9], [279.4, 240.6, '#ff4b3e', 1.9], [293.2, 238.8, '#ffd25a', 1.9], [307.1, 236.2, '#5fe08c', 1.9], [321.0, 233.0, '#6fd3ff', 1.9]], 'garland': [[17, 374.5, '#ff4b3e', 2.0], [52, 380.3, '#ffd25a', 2.0], [88, 385.5, '#5fe08c', 2.0], [105, 387.6, '#6fd3ff', 2.0], [123, 389.5, '#ff8f3a', 2.0], [158, 392.4, '#ff4b3e', 2.0], [175, 393.3, '#ffd25a', 2.0], [193, 393.8, '#5fe08c', 2.0], [228, 393.8, '#6fd3ff', 2.0], [245, 393.3, '#ff8f3a', 2.0], [263, 392.3, '#ff4b3e', 2.0], [298, 389.4, '#ffd25a', 2.0], [315, 387.6, '#5fe08c', 2.0], [333, 385.4, '#6fd3ff', 2.0], [368, 380.3, '#ff8f3a', 2.0], [403, 374.5, '#ff4b3e', 2.0]], 'hooks': [[70, 382.0], [140, 390.1], [210, 393.0], [280, 390.1], [350, 382.0]], 'lanterns': [[152, 256], [268, 256]], 'star': [210, 247]},
     'i_bell': 'UklGRtgCAABXRUJQVlA4WAoAAAAQAAAAUwAAUwAAQUxQSEICAAABkAVJsmlb6z7btm3bxvXXs23btm3btm3btg4v5qH3vntmneefiJgA9d9iFt+Wg2Zv2TJ7UEufTJ4hZsDM+2T67nS/mLrFHO0kC53DY+oUvvVrsvhls3DaxDtKjAfiaZL9EbE+yq6Ft42Ybd4a1CGzV4aUzZE8SpTkOcsNu2aCqJa4zDYT09Mp0xlmm7BlEhblChmuT6/CnGmzAV0RNp0MhytLxxvQZFE5ybC1sriXAWWRtMRgkrJ8ssF8QcmC0JWI1kW8jIISyRlN0JZBMWZ0ABom5zkaoVjHoQdiMhAMTcmTEVFSKY3RTsW8H9WTsgi15uqA5kp5jgpyFUd3hEQh6I7AFSUEkJeMROiOYn+I4srIgE7xnUOpZeRH2/l2oZwySqEVfCtRCRll0TK+5ajMv2Fl0BK+JaL6o6V8S1E/ESmdaBrfTORMImEF4ap83oiWCShE+KASeAJRIb7zKDSrhNyh6DxbY8KzlMg5iBowxXiFPiWQkcCGXkXlGUW4ixLaDdEwlpRudDuClAgPkTslxwbCOweI3YVoNUNJ0rikdSd0OmNZFtI6gVWl9YprVbTHOt1Vlmd7oM+HEtYpVanfAC3710us/pxG67x8mbeZwJXLO0fTLvljIiJvI38iokdJdJtFPz6PjxK9/oGm6rYL0MFwP4Q/RHCbbmMRjfhhLOHRuhUxoPenL7wnw8K6qTUGplcq7VO7w+ZMpZ8KDApLUHXlCb2DzLmrK8+Yea2J0NUZlMfMv/7SU4fj6aX1edW/4VZQOCBwAAAA8AcAnQEqVABUAD4tDoZCoYb/2QAGALEtIQ4ABY6BUwJnp+igEPmv/o6qMeaaUtw1Z/wSWlKhX8/s5VRRaJB1RkjM8geSc0AAAP7sQ8v//50w++u8a/xSUf//53KAWPv//+4vxBf/QzXH//87lAAAAA==',
     'f_game': 'AAEAAAAQAQAABAAAR0RFRgBFAEsAADZAAAAAHEdQT1O/37l+AAA2XAAAD8hHU1VCE4QpeAAARiQAAAAwT1MvMnZzgO4AAAGIAAAAYFNUQVT0I98bAABGVAAAAEBjbWFwCFkHTgAAA2wAAACmZ2FzcAAAABAAADY4AAAACGdseWYvJoJOAAAE4AAALyZoZWFkHX6SQQAAAQwAAAA2aGhlYQeiAgQAAAFEAAAAJGhtdHjEiAYxAAAB6AAAAYRsb2NhPMhH5gAABBwAAADEbWF4cABwAOMAAAFoAAAAIG5hbWUyHlBpAAA0CAAAAg5wb3N0/58AMgAANhgAAAAgcHJlcGgGjIUAAAQUAAAABwABAAAAAgBCN7aXg18PPPUIAwPoAAAAANRN3NgAAAAA3kZxSv98/xQEVQPmAAEABgACAAAAAAAAAAEAAAPO/xQAAARx/3z+HQRVAAEAAAAAAAAAAAAAAAAAAABhAAEAAABhAH0ABwBkAAQAAQAAAAAAAAAAAAAAAAADAAEABAIfArwABQAAAooCWAAAAEsCigJYAAABXgAyASwAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAc3NkZQCgACAAfgPO/xQAAAPnAPwAAAABAAAAAAH0ArwAAAAgAAQCHwAyAscABAJhAB4CdwAOAo8AHAJbACYCZQAmAs8AIwKKABwA7wAcAhMADwJVACgCOQAyAykAHAKeABwC0QAOAlMAIwMOAA4CXAAjAh4ACwKAAA8CowAcAtgAFAOzAAkCsQAIAn4AAAJWAA4CLQAPAioAHgH3ABkCKgAPAhcADwGjAAUCIgAOAjMAHAD7ACMA6v98AgAAIwE3ACMDFwAcAjYAHgIuAA4CHQAaAh8ACgGwAB4ByQAPAa0ACgI4AB4CQQAJAuEABgIaAAYCQAAGAiEADgI1AA4BewAFAjYADgI1AA4CJwAFAe0ABQIJAA4CCgAFAh0ADgIJAA4A6wAAANwADgDfAA8A3QAOANwADgD4ABwB3AAFAdT//QK5//8B6f/9Aev//wGTAA4DAAAFAWUAEwFlAAUBYgAFAWIABQFEABwBRAAFAY8ADgDBAA4DTAAOArgADgDKABwBugAMAeoADgG9AA4CRwADAkcABQIsABYB6QAaAwsAHAAAAC8BwAAvAAAAAgAAAAMAAAAUAAMAAQAAABQABACSAAAAEAAQAAMAAAAvADkAQABaAGAAegB+//8AAAAgADAAOgBBAFsAYQB7//8AAAAFAAD/wAAA/7oAAAABABAAAAAsAAAANgAAAD4AAAA/AEQAUgBHAFcAXgBVAFMATABNAEYAWABBAEoAQABIAEIAQwBbAFkAWgBFAFQAUABJAFEAXQBLAGAATgBWAE8AXAAAuAH/hbAEjQAAAAAAADUAgwDaAQoBQwF1Ac8CDQIsAmcCoQLHAxADSAOCA7gEAQRKBK0E2gUSBT8FjAXJBfkGLQZ3BsUHEQdfB6YH6QhLCIgIvQj4CTMJXwm+CgIKNwqGCtYLEgtuC7IL9QweDGYMqAzUDQYNQw1zDcAOJA5bDr4PCA88D6IP7A/sEAUQNxBjEKgQ2REwEXER4BIBEiESPxJdEpMSyRMkE30TqhPXFBEUMRS7FTwVWxXSFgkWQBZuFp0W3RcLF24XixeTAAIABP/nAsMCswAYABwAACUWFgYHBiYnAwMGBicmJjY3EzY2MzIWFhcDNzMXArIPAhwfMDQXqqgYNC8fHQIP+wwvGRIfGgjyTKVMdh4qIBAXETEBXP6jLxEXDyAqHgIIGB0NGBH+C5ycAAACAB7/+AJNArQAGwA4AAAXIiYmNRE0NjYzMzIWFhUUBgYHHgIVDgMjJzMyNjY1NC4DIyMiJjU0NjMzMj4CNTQmIyN5LSYICCYu6j1gOAcPCxEYDAEjPlAtmY8HGBMFCg0RCg0oIiUqDAgMBwQVH3kIGysXAgQWKhs7YjkTJyURFTEzGjBTPSO3BRcbDhMLBQIiKykhAggPDRcQAAABAA7/7QJqAroAPQAABSIuAzU0PgMzMhYWFxYWFRQGBwYGIyImJy4CIyIOAhUUHgIzMjY2NzY2MzIWFxYWFRQGBw4CAXgnYGFRMTFQYWIpM04xBhQjCwsUIxENGBEHFiYfGj02IiM2PRkaJB0MCxoNESITCwsjFAcuThMZNlZ4T0x0VDQZGRsEDR8aDRwPHBoMCwUNCxMpQy8wQikTCRAICAwcHREdDBkeDAQcGAACABz/+AKBArQAFAAfAAAXIiYmNRE0NjYXMzIeAhUUDgIjJzMyNjY1NCYmIyN3KyYKCCYurEd+YTc3YX9JTlEtTC0tTC5QCBoqGAIFFiobATZffkdJgGE3ty1LLi5MLQABACb/9wJNArMAJwAAFyImJjURNDYzITIWFhUUBgYjIRUzMhYWFRQGBiMjFSEyFhYVFAYGI4EtJggpNQFuFykbGyoX/uy5FyQWFiYXtwEVFykbGyoXCRsrFgIFNCcIJi4tJghZByAoJiEGWQgmLi0mCAABACb/9wJMArMAIQAAFyImJjURNDYzITIWFhUUBgYjIRUzMhYWFRQGBiMjFRQGBoEtJggpNQFuFykaGyoX/u24FyUVFiUXtwgmCRsrFgIFNCcIJi4tJghZByEoJiAGtRYqGwAAAQAj/+0CogK/AEAAAAUiLgI1ND4CMzIWFhcWFhUUBgcGBiMiJicuAiMiBgYVFBYWMzI2Njc1IyImJjU0NjYzMx4CFRUUBgcOAgGDSH9iNzhjgkogSkcaFSMMCxMmEQsXFAYiLxovTi4wTy4SIyINShIgFBYiEa8oIAcwKRk+RxM6ZoZMSX9hNwwZEg4gGAwcEBwZCwwEDQstTjAxUzMCBgVWByAnJyAGARsmFc0cOxUNEQkAAwAc//gCbgKzABEAIwAnAAAFIiYmNRE0NjYzMhYWFREUBgYhIiYmNRE0NjYzMhYWFREUBgYTNSEVAhItJggIJi4uJQgIJv43LSYICCYuLiUICCYeAQQIGysWAgQWKhsbKhf9/BYqGxsrFgIEFiobGyoX/fwWKhsBD5ycAAEAHP/3ANMCswARAAAXIiYmNRE0NjYzMhYWFREUBgZ3LSYICCYuLiUICCYJGysWAgUWKhsbKhf9+xYqGwAAAQAP/+0B7QKzACgAABciLgIxJiY1NDY3NjYzMhYXHgIzMj4CNRE0NjYzMhYWFREUDgLoKkQvGQ0WERIRIBAUIQ0EDhYQEBsTCgknLiwlCShIXxMYIBgOHRMQIRMSEhgOAwsJCxUdEgFbFy4eHCsW/pg1XUcoAAEAKP/pAj4CwQAkAAAXIiYmNRE0NjYzMhYWFRU3NjYWFxYWBwcXFgYHBgYmJycVFAYGgy0mCAgmLi4lCK4XKCoZKQIixMUlBSkeKiQWrwgmCRsrFgIFFiobGyoXiscZFAwYJTgkyMUlOyIYDBUax40WKhsAAQAy//cCKgKzABcAABciJiY1ETQ2NjMyFhYVETMyFhYVFAYGI40tJggIJi4uJQj0EyMXGCMTCRsrFgIFFiobGyoX/jwGIScmIQcAAAEAHP/4Aw0CsgAwAAAXIiYmNRE0NjYzMhYWFxMjEz4CMzIWFhURFAYGIyImJjURBw4CIyImJicnERQGBnYsJggIJi4fHQ0HzwbOChEdGy0mCAgmLi0mCHUEEB4bGx8QBHQIJggaKhgCBBYpGwgMCP72AQkLDAYbKhf9/BYqGhsrFgEcnwUUEBATBp7+4xYqGgAAAQAc//cCggKyACMAABciJiY1ETQ2NjMyFhcTETQ2NjMyFhYVERQGBiMiJicBERQGBnYsJggIJy0sIA36CSYtLiUICCYuIiMM/v0IJgkbKhcCBxYoGhYR/rABHxYoGhsqF/38FiobCxABVv7qFiobAAIADv/sAsMCuwATACcAAAUiLgI1ND4CMzIeAhUUDgInMj4CNTQuAiMiDgIVFB4CAW1Jf2A3NV59R0l/YDY1X3tMIjwtGRotOyEiOy0aGi07FDdigUlMhGQ4N2KDTEqCYzi3Gy9BJSVAMRsbMUAlJEAxGwAAAgAj//gCRQKzABkAJAAAFyImJjURNDY2MzMyHgIVFA4CIyMVFAYGEzMyNjY1NCYmIyN+LSYICCYuxyZYTzIyT1gnawgmLmwNIhoUIRVrCBsrFgIEFiobH0BgQkFgPx9gFiobAXINIBwVIRMAAgAO/+oDBAK7AB0AMQAAJRYWBwYGJicnBgYjIi4CNTQ+AjMyHgIVFAYHBTI+AjU0LgIjIg4CFRQeAgLPKwofFiQpHDgpYjZJf2A3NV59R0l/YDYREP7GIjwtGRotOyEiPC0ZGi07nhw3LB8WDBIkHiI3YoFJTIRkODdig0woTCMZGy9BJSVAMRsbMUAlJUAwGwADACP/7gJVArMAGQAjAC8AABciJiY1ETQ2NjMzMh4CFRQOAgcjFRQGBiUGJicnNxcWFgYBMzI+AjU0JiYjI34tJggIJi7JJlhOMhs1SzChCCYBdS00HrjQfBQLFv6bbgkZFg8UIRRsCBsrFgIEFiobH0BgQi5QQTEOYRYqGxgiDSj6GqcdKCQBQwcRHBUVIRMAAAEAC//tAhACvgBFAAAFIi4CJyYmNjc2NhYXFhYzMjY2NTQuAicuBDU0NjYzMh4CFxYWBwYGJy4CIyIOAhUUHgIXHgMVFA4CAQ89VTYcAxQJFRkXLCsUGCIWGyIQIjdEIRQmIRgNPWtEMUYtGAMhBhseOiYIEBsbChQOCSA1QCEbMiYXMk9ZEx4pIgQZKCgYFgUYFxsTDRsVERMOEQ4IGB8rNiI9YDgQFhMDHisoKwsYBg8LBwsQCRUXDAwKCRwsQS9BWzcZAAEAD//3AnECtAAcAAABMhYWFRQGBiMjERQGBiMiJiY1ESMiJiY1NDY2MwIlEyIXFyMTigglLiwmB4sSIxcXJBICtAYgJyYhBv42FikaGykWAckHICcmIAYAAAEAHP/sAocCtAAlAAAFIi4CNRE0NjYzMhYWFREUFhYzMjY2NRE0NjYzMhYWFREUDgIBUExzTicIJi4uJggWNzImOB8JJi0uJQgoT3QUPWR4OwEYFyobGyoY/ukhSDMnRy8BHBYnGhwqF/7nPHdjPAABABT/+ALFArsAFwAABSImJwMmNjc2NhYXExM2NhYXFhYHAwYGAW4hLgvtExMuIC0gDJ6eDSAuHjIQFO0KLwgZGQIJLDMWEgEeH/57AYUfHgIRGDEs/fcWHAABAAn/+AOkArsALgAABSImJicDJjY3NhYWFxMTPgIzMhYWFxMTPgIXHgIHAw4CIyImJicDAw4CASIgJBACtA8VNCIqHAtoUgMPJCImJQ4DUmgLGywiJB4BCrMCDyQiIiYQAV5eARAlCBofBQIEMjERCwIgIv7QASsKIBkcIAj+1AEyISEEDA0dKiH9/AYeGh8hAwE0/s0FIR4AAgAI/+kCqgLDAA8AHwAAJQYGJicBJiY3NjYWFwEWFgUmNjcBNjYWFxYGBwEGBiYCgRspJhf+KiEBJxspJxYB1iIC/YYoASIB1hcmKRsoAiH+KhYnKRAYDxMaAgQjOiQZDxMb/fslNyQkNyUCBRsTDxkkOiP9/BoTDwABAAD/9QJ8AsAAGwAAARYWBwMVFAYGIyImJjU1AyY2NzY2FhcXNzY2FgJILAgaxwgmLi4mCMccDCsfLCQRhYsTIywCpB43Jv7WrxYqGxsrF60BKic4HBUHGRzW1h0YCAABAA7/9QJIArQAIQAAFyImNTQ2NwEjIiYmNTQ2NjMhMhYVFAYHATMyFhYVFAYGI2kmNQYHARbEFiwdGysWAXYmNQYH/urWFikbGyoXCzUoDhcIAYEHJSwuJgg2KA4XCP5/CCUrLSYIAAIAD//5Ag8B8wAiADIAAAUiJjczDgIjIi4CNTQ+AjMyFhYXIyY2MzIWFhURFAYGJzI2NjU0JiYjIgYGFRQWFgG0LSsBDgUdMCMtU0EmJkJSLSIvHQULASstLSUICCXTEx8TEyAUFCEUFSIHHhMHFxMpSFsyMVpHKRQYCBkcGyoW/rsWKhq1FCETFCAUFCEUEyAUAAADAB7/+AIbAtgAEwAjADQAAAUiLgI3PgMzMh4CFRQOAicyNjY1NCYmIyIGBhUUFhYHIiYmNRE0NjYzMhYWBxEGBgE0MUguFgEBFy5GMCxTQiYmQVNFFCEUEyEUFCETFCCRLSYHCCYtLSQGAQcnBytJWzEwWkYpKkdaMDJcRym0FCETFCETFCAUEyEUtRsqFgIrFykaGyoW/a0aGAABABn/8gHgAfkANAAABSIuAjU0PgIzMhYWFxYWFRQGBwYjIi4CIyIGBhUUFhYzMjY2MzY2MzIWFxYWBgcOAgEfKVtQMjJPWygmOCQIFCMKCyQkEBgUFxEUIhQUIRMOEwoBDhkNESQWFQUcHQMjOg4hQWJBQGFAIRATBQwfGg0bETcLDgsUIRUVIhQGBwgOGRwaLScSAhMSAAMAD//4AgwC2AATACMANAAAFyIuAjU0PgIzMh4CFxYOAicyNjY1NCYmIyIGBhUUFhYXIiYnETQ2NjMyFhYVERQGBvYtU0EmJkJTLDBGLhcBARYuRxoTIBQTIBUUIRMUIrcoKAcFJC0uJQgIJQcpR1wyMFpHKilGWjAxW0krtBQhExQgFBMhFBMhFLUYGgJTFiobGikX/dUWKhsAAAIAD//sAggB/gAlADEAAAUiLgI1NDY2MzIeAhUUBiMjHgIzMj4DMzIWFxYWFRQGBgMzMjY1NCYmIyIGBgEgS2hAHkZ8UD5YNxo4LNUEGSYWFiIZFREIEh4MBwYxXJRwDg0PGhIYJBMUMU9cK094RCg+Rh45PBAXDQUICAUYGA0XCh4oFQExDAwNEgkTHQACAAX/9gGeAtoAGwAtAAAXIiYmNRE0PgIzMhYWFRQGBiMiDgIVERQGBgMzNzIWFhUUBgYjJyMmJjU0NrQsJggYM083FiobHCoWBwoGAwgnnHWKFikbGykXf4MiGiAKGysWAcMgRTslCCUuLSYHAgMGA/45FikbAfcFCCYuKiYKAwIoLisrAAMADv8kAgQB9QAiADUARQAABSIuAjU0Njc2NjMyHgIzMj4CNRE2NjMyFhYVERQOAiciLgI1ND4CMzIeAhUUBgYnMjY2NTQmJiMiBgYVFBYWAQkjST4mDw8QGBEPFxgjGw8aEwwEKissJActSlhFLFFAJSVBUSssOSEOGUAjEx8TEyAUEyATFCHcEyAlEhQiEBEUDhEODRcfEgGcHhoaKRb+fztcPyHiKEZZMS9YRSkkQls3TG47sBQgEhQgExQgExIgFAABABz/9wIXAtgAKgAAFyImJjURNDY2MzIWFhUVNjYzMhYWFRUUBgYjIiYmNTU0JiYjIgYHFRQGBnYtJgcIJi0tJQgPMyJAZjwIJS4sJwgQHhUbLgQIJQkbKhYCLBcpGhspF7YOHUNySKQWKRsaKhijFh8SIha0FioaAAIAI//3ANgC2AARACEAABciJiY1ETQ2NjMyFhYVERQGBgMiJiY1NDY2MzIWFhUUBgZ9LSYHCCYtLSUICCUuLSYHCCYtLSUICCUJGyoWAUYWKRsbKhf+uxYqGgIsGyoWFykaGyoWFioaAAAC/3z/JQDOAtcAGwAnAAAHIiYmNTQ2NjMyPgI1ETQ2NjMyFhYVERQOAhMiJjU0NjMyFhUUBiwVKBsbKRYIGBcPCCYsLCUHLkpYdjMlJjQzJSbbCCUtKiUJBRAeGQGAFCYZGykW/oE8XT8gAwAmNDMlJTM0JgAAAQAj/+0B+QLaACQAACUWFgcGBiYnJxUUBgYjIiYmNRE0NjYzMhYWFRE3NjYWFxYGBwcBzyUFJBsnJhp7CCUuLSYHCCYtLSUIVRgqKRcnAyRRnCE7JhwRERdzNxYqGhsqFgItFykbGyoX/uxTFxEPGSo0JEcAAAEAI//3ATIC2gAcAAAXIi4DNRE0NjYzMhYWFREUHgIzMhYWFRQGBvIuRTAeDggmLS0lCAEFCwoNHRUVHgkIGC1JNwG7FykbGyoX/lEPEQgBByMrLSYHAAABABz/9wL8AfQARgAAFyImJjURNDY2MzIWFScwPgIzMhYWFz4CMzIWFhUVFAYGIyImJjU1NCYmIyIGBhUVFAYGIyImJjU1NCYmIyIGBhUVFAYGdi0mBwgmLi0pEQ8dKhsfNCsQCyY1ITtTKwgmLi0mBwsVEBEVCQgmLi0mBwoVERQUBwgmCRsqFgFHFykaIycFFRwVECEYDSIaPHJRoxYqGxwqFqMYHxAOHxujFiobHCoWoxggDxQgE6UWKhoAAQAe//gCGgHzAC8AABciJiY1ETQ2NjMyFhYGFwcmPgIzMh4CFRUUBgYjIiYmNTU0JiYjIgYGFRUUBgZ4LSYHCCYtKSUKAQIIARkpLxUyTDMaCCUuLiYIER8XFiESCCUIGyoWAUkWKBkVHhkDBg8eGQ8mRVw2pBYqGhsqFqMXIBESIBakFioaAAIADv/uAiAB/wASACIAAAUiLgI1ND4CMzIWFhUUDgInMjY2NTQmJiMiBgYVFBYWARguXk8vKklfNkp4SDBOXS8PJx0VJhkWJBYcJhIlRWE8N2BJKkd4Sj9iRCO3DyQfGSQUFSUYHiQPAAADABr/IwITAfMAEwAkADQAACUiLgI3PgMzMh4CFRQOAgciJiY1ETQ2NjMyFhcRFgYGEzI2NjU0JiYjIgYGFRQWFgEsMUguFgEBFy5GMCxTQiYmQVPmLCYHByUsIy4KAgkmdBQhFBMhFBQhExQgAyhFWDEwWkYpKkdaMDJZQybgGigWAh8WKBsTFP2wFikaAYoUIRMUIRMUIBQTIRQAAAMACv8jAgMB8wATACMANQAANyIuAjU0PgIzMh4CFxYOAicyNjY1NCYmIyIGBhUUFhYTIiYmNxE+AjMyFhYVERQGBvEtU0EmJkJTLDBGLhcBARYuRxoTIBQTIBUUIRMUIrQsJwgBBxglFywlBwclAyZDWTIwWkcqKUZaMDFYRSiqFCETFCAUEyEUEyEU/nYaKRYCUA4RCBsoFv3hFigaAAABAB7/9wGmAfgAKgAAFyImJjURNDY2MzIWFhUnMD4CMzIeAxUUBiMiLgIjIg4CFRUUBgZ4LSYHCCYtLCUIEBAfKxsJGx8bESsjExAHCQwPGRMKCCYJGysWAUYXKRoYHQgGEhgSAwgQGhMyRgUFBQcOEwvDFioaAAABAA//7gG6Af0AQgAAFyIuAjU0NjY3NjYzMh4CMzI2NTQuAycuAzU0NjYzMh4CFxYWBwYGIyImJiMiBgYVFB4CFx4DFRQG2xxFQSoJEAwHEw0SIiIlFRMTDRceIhIXLCMVMF5FESIjIxIlAhYMGQ0QJioVDBEIDxkhExo3LhxxEg0ZIhYKGR4RCgoPEw8ICAgKBwYIBgcXJjYnNEYkBAgNCBA5HxMTEhIFCQYLDQgGAwQRIDgtVVgAAgAK//cBowKbABsALQAABSIuAjURNDY2MzIWFhURFB4CMzIWFhUUBgYDMzcyFhYVFAYGIycjJiY1NDYBLjVOMxkIJi0sJggDBgoIGikXHCr5dYoWKRsbKRd/gyIaIAkYMkwzAYQXJxkbKhb+iQsPCAQIIigtJgcB9gUIJi4qJgoDAiguKysAAAEAHv/4AhoB9AAvAAAFIi4CNTU0NjYzMhYWFRUUFhYzMjY2NTU0NjYzMhYWFREUBgYjIi4CNRcwDgIBATBTPiIIJi0uJQgRIRYWIBIIJi0uJQgIJi0hJRADERAfKwcmRVw2oxcpGxsqF6IXIBESIBakFykaGyoW/rcWKBoPFxcIBRMZEwAAAQAJ//ICNgIBABUAAAUiJicDJjY3NhYXFzc2NhcWFgcDBgYBIBwpC7EWEC4vNhZeXhc2Li8OFbELKA4WFgFRKzoWFw4y1tY0DBcXOyn+rxYWAAEABv/0AuYCAwAsAAAXIiYmJwMmNjY3NhYXFzc+AjMyFhYXFzc2NhcWFgcDDgIjIiYmJycHDgLrICMQBYUIARsdLjsNNi8EECMeISQSAy4wETctKiAShgUQIh8gIhEGLi4IDiAMGiILAUccJxwLFBEolYEKHhkZHwqAhSwgFBM1J/67DCIZFiEQe3sVIBIAAAIABv/tAhQB/wAQACIAAAEWFgYHAQYGJicmJjY3ATY2BTY2FhcBFhYGBwYGJicBJiY2AesaDxEY/sEXJicaGQ8SFgE/JTT+aBknJxcBPxcSDhsaJiUZ/sEXEQ8B1xooJhj+vhcREBgaKCcWAUMjAyYZDxAY/r0XJigaGQ8RFwFCFyYpAAIABv8UAjwCAwANABYAABcmJjcTNjYXFhYHAwYGNwMmNjc2FhcXvTEQFfMVMDIwERP1FDEf7hoKKy8zG6LWFjUrAiAvEhQWMir92y8T8gFoKDUbHQ0p9QABAA7/9wITAfMAIQAAFyImNTQ2NzcjIiYmNTQ2NjMhMhYVFAYHBzMyFhYVFAYGI2glNQ0OwGsWKhwcKhYBLyU1Dgy7hxcpGhspFwk2JRIhDawIJi0tJQg0JRMjC6wIJy0tJgcAAgAO/+oCJwK9ABcAKgAABSIuAzU0PgMzMh4DFRQOAycyPgM1NTQmJiMiBgYVFBYWAR5GYTwhDAwfPGFGRF87IQwNITtdRxogEggCEyUdHiYSEyYWMVBgYSgkXmFTMzJRYWAmKGFgUDC4GSgvLRAFOk8pKFA7OU8pAAACAAX/9QFeArMADQAbAAAFIiY1ETQ2MzIWFREUBgMGJicmNjc3NhYXFgYHAQMyKCgzMigolyI3ICEEKH8hOR8gBSgLKDMCCTIoKTP9+DIoAaQeAiIjPiNyHgUiIj0kAAABAA7/9QIvAr0AOAAAFyImNTQ2Njc+BDU0JiYjIg4CFRQGBiMiJiY1ND4CMzIWFhUUDgQjNzMyFhYVFAYGI2klNgkQCxpMUkgtCSAjFR4SCQgmLi0mCCNEYD1JdkYgMzo2JAQKnhcqGhsrFws4JRMiHw0hNjAwOCIKHxkLFR8UFScZGysWLlxLLkd3SjFQPy0dDhAIJy4sJwgAAQAO/+sCJwK9AEgAAAUiLgI1NDMyFhYXMBYWMzI2NjU0JiYjIiYmNTQ2NjMyNjY1NCYmIyIGBgcGBicmJjcUPgMzMh4CFRQGBgceAxUUBgYBGTZgSypkHB0SCQ0kIxsmFRQiFxYqGxsrFhQbDg8cExgcDwUTPywrDBQLHjJONj9fQSEZIQsJHBsTRnoVJD9RLD8KGRcZGQ4aERQaDAYkLS4jBQUODQ8VCwwTCSoRGBo6KAEZJicaKEBNJiUzHQYGFyQvHkVrPgABAAX/+AILArwAIwAABSImJjU1IyImJjU0NjcTNjYXFhYHBzM1NDY2MzIWFhURFAYGAa4tJgjzLSYIAQJNDTIyJSkGPoMIJy4tJggJJggbKxZoGysWCw4HATc3FgwKJRr/9RYnGhsqF/37FyoaAAEABf/qAd8CtQBHAAAXIi4CMSYmNTQ2NzY2MzIWFzAWFjMyNjY1NCYmIyIGBgcGBiMiJicmJjUTPgIzFzIWFhUUBgYjIwc2MjYzMzIeAhUUBgbsL0gxGQ8XEhMPHxAPHxYLGRYVHQ8QHBIMEQkBChoUDyASIBklAgwmKOUXKRsZKBWaBwMGBQMFL1ZDJ0BuFhUcFQ0dExAhExERDxIICA4ZEhEaDwYHAQkPCgoRGhABHA8rIQEIJy8rJQc1AQElQlQvRnBCAAIADv/rAfsCswAkADQAAAUiJiY1ND4DMzIWFhUUBgYjIg4DMScwNjYzMhYWFRQGBicyNjY1NCYmIyIGBhUUFhYBC09xPSRDX3dFFigaGyoXLT8pGAkMFSESP2pAQG1HFhwNDhoRFB8QDBsVRYFZTIJpSigIJi4tJggYJCQYCwkIOl44QGg9qwsYEg8WDAwVDhMZCwABAAX/9wIFArIAIwAAFyImJjU0PgQ3IyImJjU0NjYzITIWFhUUDgQVFAYGwS0mCRkpLywhBcgWKhsaJxUBTy4lCCI0PDQiCScJFCUXNGBYTT8uDgkmLS0mCBsqFydXW11cVygWJBQAAAMADv/qAg8CwQAnADcARwAABSImJjU0PgMHFi4CNTQ2NjMyFhYVFA4DNyYeAxUUDgInMjY2NTQmJiMiBgYVFBYWEzI2NjU0JiYjIgYGFRQWFgERSXVFFh4ZBg0PCx0ZQG1CQWo/EBYSAwoMBhkdFS5LWS0XIBERIRgXIRESIRgRFwwNFxEQGAwNGBY/bUUhNygXBQkKByA2JD5jOztmPxgrIRQECQkFGCg3IDlaPiCvDxwTExsODhsTExwPASMKEw0NEwoKEw0NEwoAAAIADv/2AfsCvgAkADQAABciJiY1NDY2MzI+AzEXMAYGIyImJjU0NjYzMhYWFRQOAxMyNjY1NCYmIyIGBhUUFhZ1FScZGysXLT8pFwkNFSISPmpAQGxDT3I9JENgeEAVHhANGxYWHA0PGgoJJi0uJQgYJCQYCwgJOl43QWg9RYBaTINpSicBtwsWDhQYCwsXEw4XDAABAA7/9gDOALYADQAAFyImNTQ2NjMyFhUUBgZuNSsTKiQ1KhIqCio0JSoTKzYjKhIAAAEAD/9jANAAtgAfAAAXMCYmNTQ2NzY2NyYmJyYmNT4CMzIXFhYVFAYHDgIqDQ0RBQIgBA0VCA4FAQgpMDYWDgUBAgUvRp0EEhYaEgECGx8DCwcOKhMWKx0WDikUChMJOVw3AAACAA7/9gDPAd8ADQAbAAATIiY1NDY2MzIWFRQGBgMiJjU0NjYzMhYVFAYGbzUrEyokNSoSKiU1KxMqJDUqEioBHyo0JSoTKzYjKhL+1yo0JSoTKzYjKhIAAgAO/2IAzgHfAB8ALQAAFzAmJjU0Njc2NjcmJicmJjU0NjYzMhcWFhUUBgcOAhMiJjU0NjYzMhYVFAYGKQ0NEQUCIAQNFQcPBREqJjYXDgQBAQUvRhw3KRArJjkmCCieBBMWGhEBAhwfAwoHDicTJSoTFg4nExASBzldNwG8LTElKxMrNxYsHQAAAgAc//YA3AK3ABEAHwAANyImJjURNDY2MzIWFhURFAYGByImNTQ2NjMyFhUUBgZ8LSYICCYuLiUICCYuOiYJKDA7JAgo7BglFAEnFCYZGScU/tkUJRf2LTQWLB0sNRYsHQACAAX/9gHOAsQAMAA+AAA3IiYmNTU0PgQ1NCYjIgYGBw4CJy4CNz4EMzIWFhUUDgMjNxUUBgYHIiY1NDY2MzIWFRQGBuwqIwcVISYhFSAkEBYLAwoZJiAiHwMJAQ0cMUk0Qmk9HCorHwMHCCQtOiUIKDA7JQgp6hckEwcgJhcPDxcUHRoICwYeIgcMDhokHQMfKyocO2M+LUEqGAoMChEhFPQsNRYsHSw1FiwdAAAB//0A/AHWAr0AJwAAEzIWFRU3NhYXFgYHBxcWBgcGJicnBwYGJyYmNzcnJiY3NjYXFzU0NuovJjAjKA0PGi8bHxIOJCYzGhQcFjImJQoZFyUpFg8QLCgmJgK9JS8fDwkaKy0vEAgsHi0aHAkmGycdAhsaMCMhCwkuLy8aDgwkLCQAAv////oCuAKxAEsATwAAFyImNzcjIiY3PgIzMzcjIiY3PgIzMzc+AjMyFgcHMzc+AjMyFgcHMzIWBw4CIyMHMzIWBw4CIyMHDgIjIiY3NyMHDgITMzcjoyIkBBEzJhoIBhggEDQOMyUbCAYYIBA0DwQGISwkJwQVeA4EByEsJCYEFCQmGAYFGR8QJw0kJhoIBhkeECcMAwwkKCElBBF3DAMMJFZ4DXYGFhZtISgiHAZUICgiHAZYFigbGRl/WBYoGxgYgSAoIhwGVCAoIh0GShQkFxYWbUoUJBcBJlQAAf/9/78B6QLjAA8AABcmJjcBNjYWFxYWBgcBBgY8LhETASwOHSkdIRsEDv7VEy8uFispAnMcGAQOEB0lHf2TKwsAAf///8IB6gLlAA4AAAUGBiYnASY2NzYWFwEWBgGvHioeC/7TEhQrLDITASkSEi4OAhoZAnUkLhUUDyf9kiswAAEADgCuAYUBUwARAAA3IiYmNTQ2NjMzMhYWFRQGBiNaDyQZGiQP3RAkGRgjEq4HIyopIQcHIikpIwcAAAEABf8jAvz/tgARAAAXIiYmNTQ2NjMhMhYWFRQGBiNHDx8UFR8PAnIPHxQVHw/dBh8kJR8GBh8mJB4GAAEAE/9RAWADCQAlAAAFIi4DNTQ+AzMyFhYVFAYGIyMiBgYVFB4CMzIWFhUUBgYBGzdXPikTEig+VzoRHxQTHRAFEzIlER0nFhEfFBUgrztke4Q8OoR9Zj0IHSEiHQZGlHdHelw0Bh0jIh0GAAEABf9RAVMDCQAlAAAXIiYmNTQ2NjMyPgI1NCYmIyMiJiY1NDY2MzIeAxUUDgNKECAVFCAQFicdESUxFAUPHhMUIBA6Vz8nExQoP1avBh0iIx0GNFx6R3eURgYdIiEdCD1mfYM7PIR7ZDsAAAEABf9TAV4DBwBCAAAFIi4CNSc0LgIjIyImNTQ2NjMzMj4CNTc0PgIzMhYWFRQGBgciBgYVFRQOAgceAxUHFBYWMzIWFhUUBgYBESM7KxgBChAPBgUdGRMaCAMFERELARgrOiMUIxcXIxMDBAIFDRcRERcNBQECBAMTIxgYI60aL0EmugwOBwIlJyYgBwIHDg2+JT8uGgcgJSQgCAEECwyeJC8fFgkKGCAsH54EBwMGICYmIAYAAQAF/1MBXgMHAEIAABciJiY1NDY2MzI2NjU1ND4CNy4DNTU0JiYjLgI1NDY2MzIeAhUVFB4CMzMyFhYVFAYjIyIOAhUVFA4CUhEkGBgkEgMEAgUMFxERFwwFAwQDEiQXFyQTIzosGAsREQUDCRkTGR0FBg8QChkrO60GICYmIAYDBwSeHywgGAoJFh8vJJ4MCwQBCCAkJSAHGi4/Jb4NDgcCByAmJyUCBw8MuSZBLxoAAAEAHP9TAT8DBwAdAAAXIiYmNRE0NjYzMzIWFhUUBgYjIxEzMhYWFRQGBiNxKiQHByQqkA8cExMdDzs8DxwTEx0PrRsqFQMAFikbBiAnJiAG/X4GISclIAYAAAEABf9TASgDBwAdAAAXIiYmNTQ2NjMzESMiJiY1NDY2MzMyFhYVERQGBiNEDh4TEx0OOzoOHhMTHQ6PKyQHByMrrQYgJSchBgKCBiAmJyAGGykW/QAVKhsAAAIADgFZAYECswATACcAAAEiLgM1NDY2MzIWFhUUDgMjIi4DNTQ2NjMyFhYVFA4DAS0RGhQNBgcjKikiBwYNFBvfERsTDQYHIiopIgcGDRQbAVklO0Q+FBguHh8uFxQ+RDslJTtEPhQYLh4fLhcUPkQ7JQAAAQAOAVkAswKzABMAABMiLgM1NDY2MzIWFhUUDgNgERsTDQYHIiopIgcGDRQbAVklO0Q+FBguHh8uFxQ+RDslAAIADv9+Az4CdwBSAGcAAAUiJiY1ND4CMzIeAhUUDgIjIiY1NDQxDgIjIi4CNTQ0Nz4DMzIWFhcHNjYzMhYHAxQWMzI+AjU0LgIjIgYGFRQWFjMyFhYVFAYGAzI+Ajc1NC4CIyIOAgcVFBYWAXlvo1k6aZBVYZ1vOy5LWSpDVQcVGxEeNioXAQQkNkAhFSMbBxcCIiUgIgMoBw8MJicaJ0ppQlB3QTRmSxwcCxUfBwoTEAsBBgwQCQoUEAoCDBSCXax0U4tmODZkjllLbkgkTkEBBAUKBhsuPCEGCwYkQjQeDBcQBh8bFhn+ywcEDSNDNzhZPiE8a0lTcDkJHR4hHAYBWwgOEgoFChAMBggOEgsGCxQLAAMADv/vAqwC1AA7AEwAXAAABSImJjU0NjY3LgI1NDY2MzIWFhUUDgIHHgIXNjY3NjYzMhYWBwYGBzoCMzIWFRQGIyImJicOAicyMjMuAycOAxUUFhYTPgM1NCYjIgYGFRQWFgEGUW84Fy8jCxAIMmJHPVcvGy44HRAhJBILDwQFLygnIAgBAhoXAgMEASkpJC8bNjUaHTw8FwYLBAoVFRQKAwQDAhEgEBQcEQgTEREWCgMFES9dRSRBPx4bMjAWP1UrKk43IzoyKxQUJiIPESMSGRcUGwshQyEqKTQmCRINDxULnQoWGBgNBQoKCgURGAwBVw0UEA0GDxAIEQ0JFBUAAAEAHP8fAK4C2AARAAAXIiYmNRE0NjYzMhYWFREUBgZkJB4GBh8kJR4GBh/hGyoWAwUWKRobKRb8+hUpGwAAAQAM/6sBrALaAFQAACUUDgIHFRQGBiMiJiY1NS4CJyY2NzY2FhcWFjMyNjY1NCYmJy4DNTQ+Ajc1NDY2MzIWFhUVFhYXFhYHBgYmJy4CIyIOAhUUFhYXHgMBrBQlNSEGGyAfGwUZLSUPFwYfEyUjDhEcExUaDDFKJBMiGg8SIzEfBRsgHxsGFyQXHAUXDyEiFAcNFRUIDgsHHzMdGjMqGeIlOy0eCDYTJBcYJBI2BhYeEyArHhEFExIUEQoVEBIPEBEJGiUxISE2KRwHLhMjFxgjEysEExMYIiIYFAYNBQwIBQkMBhISCgYGFCQ6AAIADgAYAdwB5QARACMAADciJiY1ETQ2NjMyFhYVERQGBiciJiY1NDY2MyEyFhYVFAYGI/UpIgcHIykpIgcHIsQSJBcZJxQBKBQmGBcjExgZJhQBKRQlGBgmFP7XFCYYlAcjKSoiBwcjKikiBwAAAgAOAFABrwGzABEAIwAAEyImJjU0NjYzITIWFhUUBgYjBSImJjU0NjYzITIWFhUUBgYjVw4iGBgiDwENECIYFyMR/vMPIhgZIg8BDQ8iGBciEQEVBiIoJyAHByAoKCEGxQYiKCchBgcgKCghBgABAAP/9QJCAowAGQAANwYGJicmNjY3JSUuAjc2NhYXBRYWFRQGB40SJScWFgQeEgEU/u0SHgMUFSclEgGNCx4bDQwLDBIjIysaC6OjCxsrIiQSDAvsBhwlHCYIAAEABf/1AkQCjAAZAAAlJSYmNTQ2NyU2NhYXFgYGBwUFHgIHBgYmAbr+cw0bHwoBjRIlJxUVBB4S/u0BFBIeBBYVKCUM7AgmHCUcBuwLDBIkIisbC6OjCxorIyMSDAABABYAigITAWkALAAAEzIeAzMyPgIzMhYXFhYVFA4CIyIuAyMiDgIjIiYmJyYmNz4D1BsmHBQQCA4QDRYUDBgNGRciOEEeGyccFREIDg8NFRUIEhMKJQgWBBcpPAFpDBARDBEXEQkKEB8PFzIqGgwREQwSFxIFDAgfKCEFHiIZAAEAGgDbAc8CAgAZAAATMhYXFxYWBgcGBiYnJwcGBiYnJiY2Nzc2NvURGQqIDBIGGhomGwpVVQobJRsaBxMLiQkZAgIPCokLGyUaGgYSClZWChIGGholGwuJCg8ABQAc/9oC7wLjABEAHQApADUAQQAAFy4CNwE2NhYXFhYUBwEGBiYDIiY1NDYzMhYVFAYnMjY1NCYjIgYVFBYBIiY1NDYzMhYVFAYnMjY1NCYjIgYVFBbCDhECCAFoCBIYDxAQCP6WBxEXD0tbWUxPWFZRGRYVGhkVFQGiS1xaTE9XVVEaFRUaGRUVGwgRFg0Cpw4NAgkJExMM/VUOCgQBamRSVGRhVldgghocHRcXHR0Z/itkUlVjYFdYX4IZHR0XGB0dGAAAAQAvAgYBXALcAA0AABMnJiY3NjYXFxYWBwYG/p0lDQwNIiWZJQ8NDSECDTINKCgsFAovDCkpKxQA//8ALwIGAVwC3AAGAF8AAAAAAAAACwCKAAMAAQQJAAAAqAAAAAMAAQQJAAEAGgCoAAMAAQQJAAIACADCAAMAAQQJAAMAOADKAAMAAQQJAAQAJAECAAMAAQQJAAUAGgEmAAMAAQQJAAYAIgFAAAMAAQQJAQAADAFiAAMAAQQJAQEACgFuAAMAAQQJAQYACADCAAMAAQQJAQ4ADAF4AEMAbwBwAHkAcgBpAGcAaAB0ACAAMgAwADEANgAgAFQAaABlACAARgByAGUAZABvAGsAYQAgAFAAcgBvAGoAZQBjAHQAIABBAHUAdABoAG8AcgBzACAAKABoAHQAdABwAHMAOgAvAC8AZwBpAHQAaAB1AGIALgBjAG8AbQAvAGgAYQBmAG8AbgB0AGkAYQAvAEYAcgBlAGQAbwBrAGEALQBPAG4AZQApAEYAcgBlAGQAbwBrAGEAIABMAGkAZwBoAHQAQgBvAGwAZAAyAC4AMAAwADEAOwBzAHMAZABlADsARgByAGUAZABvAGsAYQBMAGkAZwBoAHQALQBCAG8AbABkAEYAcgBlAGQAbwBrAGEAIABMAGkAZwBoAHQAIABCAG8AbABkAFYAZQByAHMAaQBvAG4AIAAyAC4AMAAwADEARgByAGUAZABvAGsAYQBMAGkAZwBoAHQALQBCAG8AbABkAFcAZQBpAGcAaAB0AFcAaQBkAHQAaABOAG8AcgBtAGEAbAAAAAMAAAAAAAD/nAAyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAB//8ADwABAAAADAAAAAAAAAACAAIAAQAjAAEAJQA0AAEAAQAAAAoALgA+AAJERkxUAA5sYXRuABgABAAAAAD//wAAAAQAAAAA//8AAQAAAAFrZXJuAAgAAAACAAAAAQACAAYOCgACAAgAAgAKCFYAAQBwAAQAAAAzAJgAugDgAPIBEAEaAYQBlgGgAgYCEAIaAjACPgKsAw4DKAOmA7QENgSgBOYFGAUiBTQFbgWIBZYFoAXOBeQF/gY4BkYGRgZcBoIGpAauBvwHDgcYByoHXAeiB8AH3gf0CA4IGAg2AAIABgABAAcAAAAKAAwABwAOACIACgAlADQAHwBAAEEALwBSAFMAMQAIABT/RQAWAAAAF/+DAB7/2AAh/9gAJv/sADD/pgAx/5wACQAU/+IAF//sABj/7AAZ/+wAGv/sADD/4gAx/+wAQP/sAEH/7AAEABH/9gAe/+wAIf/sADH/4gAHABT/xAAW/9gAGP/YAB7/8QAw//YAMf/2ADL/9gACADD/xAAx/+IAGgAB/7AAG/+mAB3/pgAe/6YAH/+mACD/xAAh/6YAI//sACT/7AAn/8QAKP/EACn/pgAq/8QAK/+mACz/xAAt/7AALv/YAC//xAAw/7oAMf/EADL/xAAz/7oANP+6AED/agBB/2oAQ/+yAAQAFv/sADD/5wAx/+cAM//nAAIAHv/2AEH/4gAZAAH/8QAD/7oAB/+6AA//ugAR/7oAFf/2ABv/2AAd/9gAHv/YAB//2AAg/9MAIf/YACP/5wAk/+cAKf/YACr/9gAr/9gALP/sAC7/zgAv/+IAMP+wADH/vgAy//YAM/+1ADT/7AACADD/fgAx/5wAAgAw//EAMf/2AAUAFP/EABb/2AAY/9gAMP/2ADL/9gADABT/1gAX/+QAGP/sABsAA//iAAf/4gAP/+IAEf/iABT/gwAV/9gAFv+YABf/ogAZ/6MAG//2AB3/9gAe//YAH//2ACD/9gAh//YAKf/2ACv/9gAt//YALv/OAC//4gAw/9gAMf/YADL/8QAz/9gANP/2AFL/zgBT/84AGAAD//YAB//2AA//9gAR//YAE//2ABT/2AAW/+IAF//iABn/7AAb/+wAHf/sAB7/7AAf/+wAIP/sACH/7AAp/+wAK//sAC3/9gAu/+wAL//2ADD/9gAx//YAM//iADT/9gAGABT/zgAW/+IAF//iADD/4gAx/+IAMv/sAB8AAf9qAAP/xAAH/8QACv9qAA//xAAR/8QAE//sABv/iAAd/4gAHv+IAB//iAAg/7AAIf+DACf/iAAo/4gAKf+IACr/iAAr/4gALP+IAC3/iAAu/5wAL/+IADD/dAAx/34AMv90ADP/dAA0/3QAQP90AEH/dABC/3QAQ/90AAMACv/YADD/9gAx//YAIAAB/2oAA//YAAf/2AAK/3kAD//YABH/2AAb/5wAHf+cAB7/nAAf/5wAIP/OACH/nAAj/+cAJP/nACf/2AAo/9gAKf+cACr/2AAr/5wALP/YAC3/ugAu/84AL//YADD/zgAx/9gAMv/OADP/zgA0/84AQP90AEH/dABC/84AQ//OABoAG/+6AB3/ugAe/7oAH/+6ACD/2AAh/7oAI//iACT/4gAn/84AKP/OACn/ugAq/8QAK/+6ACz/zgAt/7oALv/OAC//zgAw/84AMf/OADL/xAAz/84ANP+6AED/iABB/4gAQv/OAEP/zgARAAP/2AAH/9gAD//YABH/2AAb/+wAHf/sAB7/7AAf/+wAIP/OACH/7AAp/+wAK//sAC3/9gAu/84AMP+/ADH/wgAz/8QADAAK/2cAHv9+ACH/fgAk/+wAJ/+mACr/sAAr/4gALP+wADD/sAAx/7UAMv+wAEP/sgACADD/xAAx/84ABAAU/5EAFv+7ABf/1wAw//EADgAU/4gAFv+cABf/ugAY/+wAGf9+ACD/9gAu//YAMP/iADH/4gAy/+wAMwAAADT/7ABA/+wAQf/sAAYAFP9qABb/nAAX/7oAIv/6ADD/9gAx//YAAwAw//YAMf/2ADP/9gACADD/4gAx/+IACwAb/+wAHf/sAB7/7AAf//YAIf/sACn/7AAr/+wALf/2ADT/9gBA/7AAQf+wAAUAGf+pACQAYQAw//YAMf/2ADMAAAAGABT/dQAW/5EAF/+fABn/iAAw/+IAMf/iAA4AGf+QABv/4gAd/+IAHv/iAB//4gAg/+IAIf/iACn/4gAr/+IALv/iAC//4gAw/9MAMf/iADP/2AADACYAAAAw/9gAMf/YAAUAFP91ABb/kQAX/58AMP/iADH/4gAJABT/iAAW/5wAF/+6ABj/7AAg/+wAMP/iADH/7AAy/+wAM//iAAgAFP+IABb/nAAX/7oAGP/sACv/9gAw/+IAMf/sADL/7AACABn/tQAkAH0AEwAB/58ACv+DABT/nwAW/9cAF//kABj/5AAZ/8kAGv/XABv/4gAd/+IAHv/iAB//4gAh/+IAKf/iACv/4gAt/+wANP/sAED/nABB/5wABAAU/4gALv/wADD/2AAx/+IAAgAW/+UAF//lAAQAFP+IABb/uwAX/8kAMP/2AAwAGf/CABv/4gAd/+IAHv/iAB//4gAh/+IAKf/iACv/4gAt//YANP/sAED/nABB/5wAEQAU/5EAFv/YABf/zgAY/8kAGf+1ABv/7AAd/+wAHv/sAB//7AAh/+wAKf/sACv/7AAt//YAMAAKADT/9gBA/7AAQf+wAAcAG//sAB3/7AAe/+wAH//sACH/7AAp/+wAK//sAAcACv+pABT/dgAW/9gAF//kABj/wgAe/+cAJ//wAAUAFP+fABb/uwAX/60AMP/2ADH/9gAGABT/OAAW/1YAF/+mACv/7AAw/84AMf/sAAIAFP+TADH/0QAHAAP/4gAGABQACv9qAA0AFAASABQAJQAKACoAAgAFAAYAFAAK/2oADQAUABIAFAAlAAoAAgRgAAQAAASYBSYAGAAXAAD/zgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/uwAAAAAAAP/sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/4MAAP/2AAD/4gAAAAAAAAAAAAD/zgAAAAAAAP/2AAD/zgAAAAAAAAAAAAAAAP9+/9j/7AAA/+IAAAAA/+QAAAAA/84AAP/xAAD/8QAA/84AAAAAAAAAAAAAAAAAAP/Y//YAAP/sAAD/4v/2/+wAAAAA/+z/7AAA//YAAAAAAAAAAAAAAAAAAAAA/8EAAAAAAAD/9gAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/av+I/37/7AAAAAD/sAAA/2r/zv+m/6v/zv/sAAD/iAAAAAD/pv+cAAD/sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/RAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP/2/+wAAP/iAAD/zgAAAAAAAP/sAAAAAAAAAAAAAP/YAAAAAAAAAAAAAAAAAAAAAP+RAAD/7AAA/+IAAAAAAAAAAAAA/84AAAAAAAD/9gAA/60AAAAAAAAAAAAAAAD/nP+6AAD/9gAAAAAAAP+1/+IAAAAA/+z/7AAAAAAAAP/sAAD/7AAAAAAAAAAAAAAAAP/nAAD/zv/sAAAAAP/sAAAAAP/2AAAAAP/iAAD/zgAAAAAAAAAAAAAAAP/O/87/9gAA//YAAAAA/+IAAP/OAAAAAP/sAAAAAAAAAAAAAAAAAAAAAAAA/+z/gwAAAAAAAP+IAAAAAAAA/9gAAP+IAAAAAAAA/4gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/8QAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/2AAAAAAAAAAAAAAAAP/i/+wAAAAA/9gAAAAAAAAAAAAAAAAAAAAAAAD/7AAAAAAAAAAAAAAAAAAA/+wAAAAA/+wAAP/OAAAAAAAA/+wAAAAAAAAAAAAA/9gAAAAAAAAAAAAAAAAAAAAA/4gAAP/2AAD/7AAAAAAAAP/2AAD/7P/2//oAAP/2AAD/zgAAAAAAAAAAAAAAAAAA/9j/7AAA/+IAAAAA/+QAAAAA/84AAP/xAAD/9gAA/5wAAAAAAAAAFAAUAAAAAAAAAAAAAAAA/+IAAAAA/84AAAAA/90AAAAUAAAAAAAAAAAAAAAAAAAAAAAA/7UAAP/sAAD/2AAAAAAAAAAAAAD/2AAAAAAAAP/wAAAAAAAAAAAAAAAAAAAAAP+cAAD/9gAA//YAAAAAAAD/4gAAAAAAAAAAAAD/9gAA/60AAAAA/+wAAAAAAAD/7P9+AAAAAP/2AAAAAP/O/+IAAAAA/+z/4gAAAAAAAAAAAAAAAAAAAAAAAAAA/8kAAAAAAAD/9gAAAAAAAP/sAAAAAAAA//YAAAAAAAEAGgADAAQADAAOAA8AEAATABUAGQAaABsAHQAfACYAJwAoACkAKgAtAC4ALwAzADQAQQBSAFMAAgAXAAMAAwALAAQABAAMAAwADAANAA4ADgAOABAAEAAWABMAEwAPABUAFQAEABkAGQAGABoAGgAQABsAGwABAB0AHQARAB8AHwACACYAJgAIACcAKAAJACkAKQADACoAKgASAC0ALQAUAC4ALgAXAC8ALwAFADMAMwAKADQANAAVAEEAQQAHAFIAUwATAAIAFgABAAEAAQADAAMADQAJAAkABQAQABAAFQATABMADgAVABUABgAZABkACAAaABoADwAbABsAAwAdAB0AEAAgACAACgAjACMABAAnACgACwApACkAAgAtAC0AEwAuAC4AFgAvAC8ABwAzADMADAA0ADQAFABAAEAAEQBBAEEACQBSAFMAEgACAAAAAgAKAMAAAQDaAAQAAAA/AIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAIgAiACIAAsAAf/iABQAAAAW/2oAGwAAAB8AAAAhAAAAKQAAACsAAAAwAAAAMgAAADMAAAACACQABAAAAIIAhgABAAoAAP/iAAAAAAAAAAAAAP/2AAAAAAACAA8AAQACAAAABwAHAAIACQALAAMADQANAAYAEQASAAcAFAAUAAkAFgAYAAoAHAAcAA0AHgAeAA4AIAAjAA8AKwAsABMAMAAyABUANQBAABgAQgBRACQAVABeADQAAgAAAAIACQABAAEAAQAbABsAAwAdAB0ABwAgACAABQAjACMABAApACkAAgAtAC0ACAAuAC4ACQAzADMABgABAAAACgAsAC4AA0RGTFQAFGhlYnIAHmxhdG4AHgAEAAAAAP//AAAAAAAAAAAAAAABAAEACAACAAAAFAACAAAAJAACd2dodAEAAAB3ZHRoAQEAAQAEABAAAQAAAAABBgK8AAAAAQABAAIBDgBkAAA=',
+    'i_farm': 'UklGRggDAABXRUJQVlA4WAoAAAAQAAAAUwAAUwAAQUxQSFsCAAABkCPbtmI31+WMKezuKmfM9giYJsAgZmZW5shzUKhSpCGYmZ3/Du050BH0u/e+8zpTEhEQ3EhSJEVFLkMddA08QbZO6+ry8uXaddsCAD18eja7bXZzApUaZDNY7faIl6dV0MO+XeWJn1BuYjm1Af3JIYQcd3fWqXQ2wGIAIW2M3yB6yM+iVYQjPSzrE5FWTWqYEsOVFrak8KUkhYSkMTqpjEw6o1IXR/Sk1Z3UOpNeV+qgI/WwPhFpU/rv1ZO6OuGoTklfrSb/H4jUQUfqYR0j0oX0n3Z46P4OiymNCYtd94cOU7gD4FumMw24LX4CuE3gwp/NjkvVERg1opGV2ODPmXhWgapqTK0AK/F8CjpuFMazrieLBqq8imcRobmVFm0lT26SlwiYITzxOWyx3Lg5o0WkXbdQ8k4IHPihmI9YS+yh4mim5Md+YdTB73BUU3hA5KhvB4RT+39EjKsH/wP02zQd40rTmQRPNhnHg+azzDrw3R2RNo2v3IjcUvhVWBS/Fa6SMwWtGrlO3tAHGTtu89JoaZLIJKwqC+VZK8A4jRHY1SjUcWWOXNpBe8hFdTxYz/64Tj4mHlK/9aBmJpIp+X5AmpX2+pn7Jv+bjJX8btv2D8aqbSLuu3TqS8zw8nVzEHTS7EVIlz0eHjfZg6ArVkd33Y7xkB8KZ4vvkILybJ8+yL4FJxs6quPK+a/Z4j8F5T69sXPp2bM7mw3cf/Zsaaf7n/Oxe4/COGNCPWsSs3exqiaJK3F7FMNCrsmA11F7FJNCr+m4vYuPwShO5FsJcf1f0Uv7P9yCKgEAVlA4IIYAAABQCgCdASpUAFQAPi0OhkKhhuPrAAYAsS0hDgAFjV+AP4B+AH6Afn73+E0iTFuqTQj27g+9t0BrNIaEx6BJP+V4KpdL7yhLMZVivmddVVxk15i5hSHvPC53puOgAP6Tj506v51uuu9CespK/+zBOfO6IPnUO/O7c/OmJH872Ppg3ngQIAAAAA==',
 }
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "AlexMacros"
@@ -1018,6 +1274,10 @@ class Tally:
 def span(secs):
     m, s = divmod(int(secs), 60)
     return f"{m} min {s} s" if m else f"{s} s"
+
+
+class FarmError(Exception):
+    pass
 
 
 class Stopped(Exception):
@@ -1340,8 +1600,9 @@ class App(tk.Tk):
         self.worker = None
         self.speed = 1.0
         self.game_timer = None  # (seconds_left, read_at)
-        self.set = {"timeout": 6, "buffer": 5, "speed": "Normal", "webhook": "", "user_id": "", "seen": ""}
-        self.note, self.new_version = "", None
+        self.set = {"timeout": 6, "buffer": 5, "speed": "Normal", "webhook": "", "user_id": "", "seen": "",
+                    "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100}
+        self.note, self.new_version, self.drop = "", None, None
         self.load_settings()
 
         self.discord = Discord(self.set, self.log)
@@ -1520,6 +1781,8 @@ class App(tk.Tk):
         clock = None if left is None else f"{int(left) // 60}:{int(left) % 60:02d}"
         if self.mode == "play" and self.current is not None:
             return f"Challenge {self.current + 1}", self.phase or "On it"
+        if self.mode == "farm":
+            return "Side farm", (self.phase or "On it") + (f" · {clock} left" if clock else "")
         if self.mode == "wait":
             return clock or "All done", "until new challenges" if clock else "waiting for new challenges"
         if self.mode == "search":
@@ -1536,7 +1799,7 @@ class App(tk.Tk):
 
     def make_hud(self):
         head, sub = self.headline()
-        key = (head, sub, self.hot, self.running(), self.page_open, self.new_version)
+        key = (head, sub, self.hot, self.running(), self.page_open, self.new_version, self.set["farm_on"])
         if key == self.hud_key:
             return
         self.hud_key = key
@@ -1557,25 +1820,26 @@ class App(tk.Tk):
         self.hits["news"] = (12, 10, 66, 38)
         d.rounded_rectangle([14 * S, 13 * S, 62 * S, 35 * S], radius=11 * S, fill=(255, 255, 255, 44 if self.hot == "news" else 20))
         self.text(d, 38, 24, "v" + VERSION, 12.5, CREAM if self.hot == "news" else SOFT, shadow=False)
-        for n, lab, x in (("gear", "Settings", 81), ("bell", "Discord", 167), ("help", "How to", 253), ("log", "Activity", 339)):
+        for n, lab, x in (("farm", "Side farm", 58), ("gear", "Settings", 134), ("bell", "Discord", 210), ("help", "How to", 286), ("log", "Activity", 362)):
             hot = self.hot == n
-            d.rounded_rectangle([(x - 38) * S, 614 * S, (x + 38) * S, 664 * S], radius=16 * S,
-                                fill=(255, 255, 255, 34 if hot else 14))
+            on = n == "farm" and self.set["farm_on"]
+            d.rounded_rectangle([(x - 34) * S, 614 * S, (x + 34) * S, 664 * S], radius=16 * S,
+                                fill=(208, 31, 45, 210 if hot else 170) if on else (255, 255, 255, 34 if hot else 14))
             self.put_icon(im, n, x, 632, .74, 1 if hot else .85)
-            self.text(d, x, 652, lab, 12, CREAM if hot else SOFT, shadow=False)
-            self.hits[n] = (x - 38, 614, x + 38, 664)
+            self.text(d, x, 652, lab, 12, CREAM if hot or on else SOFT, shadow=False)
+            self.hits[n] = (x - 34, 614, x + 34, 664)
         self.hud = self.finish(im)
 
     # ------------------------------------------------------------- slide-up pages
     HELP = [("Open Roblox", "Stand in the lobby or open the Challenge screen, with AutoPlay switched on."),
             ("Press START", "It opens the Half-Hourly challenges and plays every one that still has a reward."),
-            ("Leave it", "When all 5 are done it waits for the timer and starts the new ones by itself."),
+            ("Leave it", "When all 5 are done it waits for the timer, or plays your Side farm, then starts the new ones."),
             ("Stop", "Press F8, or push the mouse into a corner of the main screen."),
             ("Good to know", "Keep the game window uncovered and the PC awake. Any window size works.")]
 
     def make_sheet(self):
         S, hot = self.S, self.hot
-        key = (self.page, hot, tuple(self.set.items()), len(self.lines), self.scroll, getattr(self, "copied", 0), self.note)
+        key = (self.page, hot, tuple(self.set.items()), len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running())
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -1591,7 +1855,7 @@ class App(tk.Tk):
         if hot == "back":
             d.ellipse([18 * S, 40 * S, 54 * S, 76 * S], fill=(31, 62, 79, 255))
         self.put_icon(im, "back", 35, 58, .8)
-        self.text(d, 66, 58, {"gear": "Settings", "help": "How to", "log": "Activity", "bell": "Discord", "news": f"Update {VERSION}"}[self.page], 25, CREAM, "f_num", "lm")
+        self.text(d, 66, 58, {"gear": "Settings", "help": "How to", "log": "Activity", "bell": "Discord", "farm": "Side farm", "news": f"Update {VERSION}"}[self.page], 25, CREAM, "f_num", "lm")
 
         def button(name, x0, y0, x1, y1, label, on=False):
             fill = (208, 31, 45, 255) if on else ((52, 88, 106, 255) if hot == name else (31, 62, 79, 255))
@@ -1613,6 +1877,8 @@ class App(tk.Tk):
             self.text(d, 28, 344, "Something not working?", 17, CREAM, anchor="lm", shadow=False)
             button("scan", 28, 364, 206, 404, "Check my screen")
             button("folder", 214, 364, 392, 404, "Open pictures")
+        elif self.page == "farm":
+            self.farm_page(d, H, button)
         elif self.page == "bell":
             hook, uid = self.set["webhook"], self.set["user_id"]
             self.text(d, 28, 108, "1. Webhook link", 17, CREAM, anchor="lm", shadow=False)
@@ -1677,8 +1943,116 @@ class App(tk.Tk):
         self.sheet_hits = {k: (a, b + 200, c, e + 200) for k, (a, b, c, e) in H.items()}
         self.sheet = self.finish(im)
 
+    TINT = [(92, 200, 110), (232, 84, 84), (178, 98, 236)]  # the game's colours for Easy, Hard, Nightmare
+
+    def farm_rows(self):
+        """The drop-downs: (key, label, options, chosen)."""
+        q, info = self.set, STAGES[self.set["farm_mode"]]
+        return [("farm_mode", "Mode", [m + " Stages" for m in STAGES], list(STAGES).index(q["farm_mode"])),
+                ("farm_map", "Map", info["maps"], q["farm_map"]),
+                ("farm_ch", "Chapter", [f"Chapter {i + 1}" for i in range(info["chapters"])], q["farm_ch"]),
+                ("farm_diff", "Difficulty", DIFFS, q["farm_diff"])]
+
+    def farm_page(self, d, H, button):
+        S, q, hot = self.S, self.set, self.hot
+        on = q["farm_on"]
+        # switch
+        d.rounded_rectangle([336 * S, 45 * S, 392 * S, 73 * S], radius=14 * S, fill=(208, 31, 45, 255) if on else (52, 78, 94, 255))
+        x = 378 if on else 350
+        d.ellipse([(x - 11) * S, 48 * S, (x + 11) * S, 70 * S], fill=CREAM + (255,))
+        self.text(d, 326, 59, "On" if on else "Off", 14, CREAM if on else SOFT, anchor="rm", shadow=False)
+        H["farm_on"] = (300, 40, 396, 78)
+        self.text(d, 28, 97, "Plays this stage while the half-hourly challenges are done.", 12.5, SOFT, anchor="lm", shadow=False)
+        rows, box = self.farm_rows(), {}
+        for i, (key, lab, opts, cur) in enumerate(rows):
+            y = 116 + i * 50
+            self.text(d, 28, y + 20, lab, 16, CREAM, anchor="lm", shadow=False)
+            opened = self.drop == key
+            d.rounded_rectangle([140 * S, y * S, 392 * S, (y + 40) * S], radius=12 * S,
+                                fill=(52, 88, 106, 255) if hot == key or opened else (31, 62, 79, 255))
+            tx = 156
+            if key == "farm_diff":
+                d.ellipse([155 * S, (y + 14) * S, 167 * S, (y + 26) * S], fill=self.TINT[cur] + (255,))
+                tx = 176
+            self.text(d, tx, y + 20, opts[cur], 15.5, CREAM, anchor="lm", shadow=False)
+            k = -1 if opened else 1
+            d.line([(368 * S, (y + 20 - 3 * k) * S), (374 * S, (y + 20 + 3 * k) * S), (380 * S, (y + 20 - 3 * k) * S)],
+                   fill=SOFT + (255,), width=max(2, int(2.2 * S)), joint="curve")
+            H[key] = (140, y, 392, y + 40)
+            box[key] = y
+        # difficulty meter, like the one in the game
+        y, n = 316, METERS.index(q["farm_meter"])
+        self.text(d, 28, y + 12, "Meter", 16, CREAM, anchor="lm", shadow=False)
+        self.text(d, 28, y + 31, "Enemy strength", 11.5, SOFT, anchor="lm", shadow=False)
+        button("farm_meter-", 140, y + 2, 172, y + 34, "–")
+        button("farm_meter+", 360, y + 2, 392, y + 34, "+")
+        self.text(d, 266, y + 8, f"{q['farm_meter']}%", 16, self.TINT[q["farm_diff"]], "f_num", shadow=False)
+        w = 172 / len(METERS)
+        for i in range(len(METERS)):
+            d.rounded_rectangle([(180 + i * w + 1.5) * S, (y + 22) * S, (180 + (i + 1) * w - 1.5) * S, (y + 31) * S], radius=4 * S,
+                                fill=self.TINT[q["farm_diff"]] + (255,) if i <= n else (31, 62, 79, 255))
+        # what will happen
+        d.rounded_rectangle([28 * S, 368 * S, 392 * S, 460 * S], radius=14 * S, fill=(15, 45, 61, 255))
+        self.text(d, 44, 388, self.farm_name(), 13.5, GOLD if on else SOFT, anchor="lm", shadow=False)
+        tip = ("It is off. Switch it on to farm between half-hourly sets." if not on else
+               "Press STOP and START to use a change you make now." if self.running() else
+               "Starts after all 5 challenges, and goes back when new ones are out. The stage has to be unlocked in your game.")
+        for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:3]):
+            self.text(d, 44, 410 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
+        if self.drop:
+            self.farm_list(d, H, next(r for r in rows if r[0] == self.drop), box[self.drop])
+
+    def farm_list(self, d, H, row, y):
+        """The open drop-down, drawn over everything else on the page."""
+        S, key, opts, cur = self.S, row[0], row[2], row[3]
+        for k in list(H):  # what lies under the list can't be pressed
+            if k not in ("back", "farm_on") and k != key:
+                del H[k]
+        grid = len(opts) > 5
+        top, cell = y + 45, 46 if grid else 36
+        high = (len(opts) + 4) // 5 * 40 + 12 if grid else len(opts) * cell + 10
+        d.rounded_rectangle([137 * S, (top - 3) * S, 395 * S, (top + high + 3) * S], radius=16 * S, fill=(4, 18, 28, 255))
+        d.rounded_rectangle([140 * S, top * S, 392 * S, (top + high) * S], radius=13 * S, fill=(24, 54, 71, 255))
+        for i, o in enumerate(opts):
+            name = f"pick{i}"
+            if grid:
+                a, b = 146 + i % 5 * 48.6, top + 7 + i // 5 * 40
+                c, e = a + 44, b + 35
+            else:
+                a, b, c, e = 146, top + 5 + i * cell, 386, top + 5 + (i + 1) * cell - 2
+            if i == cur or self.hot == name:
+                d.rounded_rectangle([a * S, b * S, c * S, e * S], radius=10 * S, fill=(208, 31, 45, 255) if i == cur else (52, 88, 106, 255))
+            if grid:
+                self.text(d, (a + c) / 2, (b + e) / 2, str(i + 1), 16, CREAM, "f_num", shadow=False)
+            else:
+                tx = a + 12
+                if key == "farm_diff":
+                    d.ellipse([(a + 11) * S, ((b + e) / 2 - 6) * S, (a + 23) * S, ((b + e) / 2 + 6) * S], fill=self.TINT[i] + (255,),
+                              outline=CREAM + (255,) if i == cur else None, width=max(1, int(1.4 * S)))
+                    tx = a + 32
+                self.text(d, tx, (b + e) / 2, o, 15, CREAM, anchor="lm", shadow=False)
+            H[name] = (a, b, c, e)
+
+    def farm_click(self, n):
+        q = self.set
+        if n == "farm_on":
+            q["farm_on"], self.drop = not q["farm_on"], None
+        elif n.startswith("pick"):
+            i, key, self.drop = int(n[4:]), self.drop, None
+            if key == "farm_mode":
+                if list(STAGES)[i] != q["farm_mode"]:
+                    q.update(farm_mode=list(STAGES)[i], farm_map=0, farm_ch=0)
+            elif key:
+                q[key] = i
+        elif n[-1] in "+-":
+            i = METERS.index(q["farm_meter"]) + (1 if n[-1] == "+" else -1)
+            q["farm_meter"] = METERS[max(0, min(len(METERS) - 1, i))]
+        else:
+            self.drop = None if self.drop == n else n
+        self.save_settings()
+
     def open_page(self, name):
-        self.page, self.page_open, self.scroll, self.sheet_key, self.hot, self.note = name, True, 0, None, None, ""
+        self.page, self.page_open, self.scroll, self.sheet_key, self.hot, self.note, self.drop = name, True, 0, None, None, "", None
 
     def close_page(self):
         self.page_open = False
@@ -1714,6 +2088,8 @@ class App(tk.Tk):
         n, self.press = self.press, None
         self.grab = None
         if n is None or self.at(e) != n:
+            if n is None and self.drop:
+                self.drop = None
             return
         if n == "go":
             self.toggle()
@@ -1721,8 +2097,10 @@ class App(tk.Tk):
             self.on_close()
         elif n == "min":
             self.iconify()
-        elif n in ("gear", "help", "log", "bell", "news"):
+        elif n in ("gear", "help", "log", "bell", "news", "farm"):
             self.open_page(n)
+        elif self.page == "farm" and self.page_open and n.startswith(("farm_", "pick")):
+            self.farm_click(n)
         elif n in ("hook", "uid"):
             self.paste_discord(n)
         elif n in ("unhook", "unuid"):
@@ -1836,6 +2214,12 @@ class App(tk.Tk):
             if d.get("speed") in SPEEDS:
                 self.set["speed"] = d["speed"]
             self.set["seen"] = str(d.get("seen", ""))
+            if d.get("farm_mode") in STAGES:
+                info = STAGES[d["farm_mode"]]
+                pick = (int(d["farm_map"]), int(d["farm_ch"]), int(d["farm_diff"]), int(d["farm_meter"]))
+                if 0 <= pick[0] < len(info["maps"]) and 0 <= pick[1] < info["chapters"] and 0 <= pick[2] < 3 and pick[3] in METERS:
+                    self.set.update(farm_on=bool(d.get("farm_on")), farm_mode=d["farm_mode"], farm_map=pick[0], farm_ch=pick[1],
+                                    farm_diff=pick[2], farm_meter=pick[3])
             hook = unlock_text(str(d.get("webhook", "")))
             if Discord.URL.match(hook):
                 self.set["webhook"] = hook
@@ -2221,6 +2605,11 @@ class App(tk.Tk):
                     nav = self.button(fr, "play")
                     if nav:
                         self.log("In the lobby, opening Play")
+                if not nav and getattr(fr, "_words", None) and self.vis.place(fr) in ("Story", "Legend"):
+                    ws = self.vis.words(fr)
+                    raid = [y for t, x, y in ws if self.vis.near_word(t, "raid", .75)]
+                    tab = [(x, y) for t, x, y in ws if self.vis.near_word(t, "challenge", .85) and raid and abs(y - raid[0]) < .02 * fr.h]
+                    nav = tab[0] if tab else next(((x, y) for t, x, y in ws if self.vis.near_word(t, "back", .9)), None)
                 if nav:
                     self.click(*nav)
                     last_nav = time.time()
@@ -2391,6 +2780,287 @@ class App(tk.Tk):
                 last_scan = 0  # no game timer: keep polling after the clock boundary
             self.pause(1)
 
+    # ------------------------------------------------------------------- side farm
+    def farm_name(self, short=False):
+        q = self.set
+        t = f"{STAGES[q['farm_mode']]['maps'][q['farm_map']]}, chapter {q['farm_ch'] + 1}"
+        return t if short else f"{q['farm_mode']}: {t}, {DIFFS[q['farm_diff']]} {q['farm_meter']}%"
+
+    def reset_due(self):
+        left = self.timer_left()
+        return left is not None and left <= 0
+
+    def tap(self, fr, *names):
+        """Click a word on the screen. Returns True if it was there."""
+        for t, x, y in self.vis.words(fr):
+            if any(self.vis.near_word(t, n, .85) for n in names):
+                self.click(x, y)
+                return True
+        return False
+
+    def open_stages(self, mode, limit=75):
+        """Get to the Story or Legend menu from wherever the game is."""
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            fr = self.frame()
+            at = self.vis.place(fr)
+            if at == mode:
+                return True
+            if at in ("challenge", "Story", "Legend"):
+                ws = self.vis.words(fr)
+                tab = [(x, y) for t, x, y in ws if self.vis.near_word(t, mode.lower(), .85)]
+                raid = [y for t, x, y in ws if self.vis.near_word(t, "raid", .75)]
+                tab = [q for q in tab if raid and abs(q[1] - raid[0]) < .02 * fr.h]
+                if tab:                       # inside a match the modes are tabs at the top
+                    self.click(*tab[0])
+                else:                         # in the lobby they are behind Back
+                    self.tap(fr, "back")
+            elif at == "modes":
+                self.tap(fr, "story" if mode == "Story" else "legendstages")
+            elif at == "lobby":
+                self.click(*self.vis.read_button(fr, "play"))
+            elif at == "end":
+                self.press_choose_stage(self.vis.read_button(fr, "choose"))
+            elif at == "panel":
+                self.tap(fr, "close")
+            elif at == "party":
+                self.tap(fr, "leaveparty")
+            elif at == "match":
+                self.leave_match()
+            self.pause(1.6)
+        return False
+
+    def pick_stage(self):
+        """Choose map, chapter, difficulty and meter, and look again until the game shows exactly that."""
+        q, info = self.set, STAGES[self.set["farm_mode"]]
+        want = (q["farm_map"], q["farm_ch"], q["farm_diff"], q["farm_meter"])
+        for _ in range(14):
+            fr = self.frame()
+            m = self.vis.stage_menu(fr, info["maps"])
+            if not m:
+                self.pause(1.0)
+                continue
+            ch = self.vis.chapter_now(fr, m, info["chapters"])
+            now = (m["map"], ch, m["diff"], m["pct"])
+            if now == want:
+                self.log("Side farm: " + self.farm_name())
+                return True
+            if m["map"] != want[0]:
+                self.click(*m["maps"][want[0]])
+            elif ch != want[1]:
+                self.click(*self.vis.chapter_spots(m, info["chapters"])[want[1]])
+            elif m["diff"] != want[2]:
+                self.click(*m["diffs"][want[2]])
+            elif m["pct"] is not None:
+                for _k in range(min(7, abs(want[3] - m["pct"]) // 25)):
+                    self.click(*(m["plus"] if want[3] > m["pct"] else m["minus"]))
+                    self.pause(0.25)
+            self.pause(1.0)
+        self.log(f"Side farm: the game shows {now if m else 'something else'}, wanted {want}")
+        return False
+
+    def enter_stage(self):
+        """Create Room, then Start if a party screen comes first."""
+        for _ in range(4):
+            room = self.until(lambda f: self.button(f, "create", every=1), 6)
+            if not room:
+                return False
+            self.click(*room)
+            if self.until(lambda f: not self.button(f, "create", every=0), 6):
+                break
+        else:
+            return False
+        t0 = time.time()
+        while time.time() - t0 < 9:
+            start = self.button(self.frame(), "start", every=1.5)
+            if start:
+                self.click(*start)
+                self.pause(2.5)
+                t0 = time.time()
+            else:
+                self.pause(0.5)
+        return True
+
+    def read_session(self):
+        """Open the Stage panel in the match, read this session's numbers, close it again."""
+        got = None
+        try:
+            for _ in range(4):
+                fr = self.frame()
+                at = self.vis.place(fr)
+                if at == "match":
+                    ws = self.vis.words(fr)
+                    x = [x for t, x, y in ws if self.vis.near_word(t, "ultimate", .8)]
+                    btn = [(a, b) for t, a, b in ws if self.vis.near_word(t, "stage", .8) and x and abs(a - x[-1]) < .05 * fr.w]
+                    if btn:
+                        self.click(*btn[0])
+                        self.pause(1.0)
+                elif at == "panel":
+                    game_scroll(fr.ox + fr.w * .84, fr.oy + fr.h * .6, -12)
+                    self.pause(0.9)
+                    fr = self.frame()
+                    got = self.vis.session(fr)
+                    if got:
+                        break
+                else:
+                    self.pause(1.5)
+            for _ in range(3):
+                fr = self.frame()
+                if self.vis.place(fr) != "panel":
+                    break
+                self.tap(fr, "close")
+                self.pause(1.0)
+        except (Stopped, pyautogui.FailSafeException):
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.log(f"Couldn't read the match numbers: {e}")
+        return got
+
+    def leave_match(self):
+        """Back to the lobby from inside a running match."""
+        for n in range(4):
+            fr = self.frame()
+            at = self.vis.place(fr)
+            if at in ("lobby", "modes", "party", "Story", "Legend", "challenge", "end"):
+                return True
+            if at == "panel":
+                self.tap(fr, "close")
+                self.pause(1.0)
+                continue
+            if at is None:
+                self.pause(2.0)
+                continue
+            self.log("Going back to the lobby")
+            gear = self.settings_button(fr, n)
+            if gear:
+                self.click(*gear)
+                self.pause(1.3)
+                fr = self.frame()
+                row = [y for t, x, y in self.vis.words(fr) if self.vis.near_word(t, "teleporttolobby", .85)]
+                go = [(x, y) for t, x, y in self.vis.words(fr) if self.vis.near_word(t, "teleport", .85)
+                      and row and abs(y - row[0]) < .03 * fr.h]
+                if go:
+                    self.click(*go[0])
+                    self.pause(1.5)
+                    fr = self.frame()
+                    if self.vis.place(fr) == "match" and not self.tap(fr, "confirm", "yes"):
+                        self.pause(2.0)
+                    if self.until(lambda f: self.vis.place(f) == "lobby", 40, 2.0):
+                        return True
+            self.pause(1.0)
+        return False
+
+    def settings_button(self, fr, n=0):
+        """The Settings button at the bottom left of a match: by its name, or by its place under the AutoPlay switch."""
+        ws = self.vis.words_in(fr, 0, .86, .25, 1, (900, 1300, 1100, 900)[n % 4])
+        auto = next(((x, y) for t, x, y in ws if self.vis.near_word(t, "autoplay", .7)), None)
+        name = next(((x, y) for t, x, y in ws if self.vis.near_word(t, "settings", .7)), None)
+        if name:
+            return name[0], name[1] - ((name[1] - auto[1]) * .32 if auto else .018 * fr.h)
+        if auto:
+            u = (auto[0] - fr.ox) / 39  # the switch's name sits 39 units from the left edge, the button 64
+            return fr.ox + 64 * u, auto[1] + 32 * u
+        return None
+
+    def match_over_soon(self, limit):
+        """With the game's Auto Retry on, wait for the 'Gained ...' lines so no win is thrown away."""
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            fr = self.frame()
+            if any(t.startswith(("gained", "goined", "galned")) for t, _, _ in self.vis.words_in(fr, .3, .55, .7, .86, 800)):
+                return
+            if self.button(fr, "choose", every=6):
+                return
+            self.pause(1.0)
+
+    def side_farm(self):
+        """Play the chosen stage until the half-hourly challenges come back. Returns False if it couldn't."""
+        self.set_state("farm")
+        self.set_screen("Opening it")
+        self.log("Side farm: opening " + self.farm_name())
+        tally, base, last, t0 = Tally(), None, None, time.time()
+        fails = 0
+
+        def start():
+            if not self.open_stages(self.set["farm_mode"]):
+                raise FarmError("couldn't open the stage menu")
+            if not self.pick_stage():
+                raise FarmError("couldn't pick that stage. It may still be locked in your game")
+            if not self.enter_stage():
+                raise FarmError("couldn't start that stage. It may still be locked in your game")
+            self.set_screen(self.farm_name(True))
+
+        try:
+            start()
+            self.all_good()
+            began = time.time()
+            checked = ended = False
+            while True:
+                fr = self.frame()
+                pos = self.button(fr, "choose", every=12)
+                if pos:
+                    ended = True  # an end screen: Auto Retry is off, so the numbers come from here
+                    self.pause(1.5)
+                    pos = self.until(lambda f: self.button(f, "choose", every=1.5), 8) or pos
+                    fr = self.frame()
+                    won = bool(self.vis.find(fr, "victory", .85)) or any(t == "victory" for t, _, _ in self.vis.words(fr))
+                    got = self.collect(pos) if won else {}
+                    tally.add(got)
+                    tally.wins += won
+                    tally.lost += not won
+                    tally.unread += bool(won and (not got or min(got.values()) < 0))
+                    self.log("Side farm: " + ("won" if won else "not won") + (". " + ", ".join(
+                        f"{v if v > 0 else '?'} {k}" for k, v in got.items()) if got else ""))
+                    fails = 0 if won else fails + 1
+                    if fails >= 4:
+                        raise FarmError("lost 4 times in a row. Pick an easier stage, difficulty or meter")
+                    self.press_choose_stage(pos)
+                    left = self.timer_left()
+                    if left is not None and left < 45:
+                        break
+                    start()
+                    began, checked = time.time(), False
+                    continue
+                if not checked and not ended and time.time() - began > 8:
+                    checked = True
+                    if last is None:
+                        base = last = self.read_session()
+                if getattr(fr, "_words", None):
+                    if self.kicked(fr._words):
+                        self.explain_stuck(fr)
+                        return True
+                    if time.time() - began > 40 and self.vis.place(fr) in ("lobby", "Story", "Legend", "modes"):
+                        start()
+                        began, checked = time.time(), False
+                if self.reset_due():
+                    self.log("Side farm: new half-hourly challenges are out, finishing up")
+                    self.match_over_soon(min(150, self.timeout))
+                    if not self.button(self.frame(), "choose", every=0):
+                        last = None if ended else self.read_session()
+                        self.leave_match()
+                        break
+                    continue
+                self.pause(3)
+        except FarmError as e:
+            self._farm_broken = True
+            self.trouble("Side farm stopped", f"It {e}. Half-hourly challenges carry on as normal. "
+                         "To use the side farm again, change it, then press STOP and START.")
+            self._trouble = None
+        if last and last is not base:  # numbers from the game's own Stage panel (Auto Retry)
+            same = bool(base) and (last["played"] or 0) >= (base["played"] or 0)  # else the game started a new session
+            old = base if same else {"won": 0, "lost": 0, "items": {}}
+            tally.wins += max(0, (last["won"] or 0) - (old["won"] or 0))
+            tally.lost += max(0, (last["lost"] or 0) - (old["lost"] or 0))
+            tally.add({k: v - old["items"].get(k, 0) for k, v in last["items"].items()})
+            if tally.wins and not tally.items:
+                tally.unread += 1
+        if tally.wins or tally.lost or tally.items:
+            self.log(f"Side farm: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
+            self.discord.send("Side farm finished", f"{self.farm_name()}\nWon **{tally.wins}**"
+                              + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(time.time() - t0)}\n"
+                              + "Going back to the half-hourly challenges.", Discord.GREEN, tally.fields())
+        return not getattr(self, "_farm_broken", False)
+
     FIXES = {"Choose Stage": "Press Choose Stage in the game yourself, then press START again.",
              "chapter tabs": "Open Challenge Stages, click Half-Hourly, make sure nothing covers the game, then press START again."}
 
@@ -2398,6 +3068,7 @@ class App(tk.Tk):
         self.timeout = timeout
         self._screen_mode = False
         self._trouble = None
+        self._farm_broken = False
         self.tally, self.total, self.sets = Tally(), Tally(), 0
         self.discord.send("Macro started", "You get a message here when the half-hourly challenges are done.")
         try:
@@ -2424,6 +3095,17 @@ class App(tk.Tk):
                 todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3]
                 if not todo:
                     self.set_finished(tabs)
+                    left = self.timer_left()
+                    if left is None:
+                        left = self.clock_left()
+                        self.set_timer(left)
+                    if self.set["farm_on"] and left > 150 and not self._farm_broken:
+                        self.side_farm()
+                        if self.reset_due():
+                            self.pause(max(1.0, buffer))
+                            attempts.clear()
+                            self.tally = Tally()
+                        continue
                     self.wait_reset(tabs, buffer)
                     attempts.clear()
                     self.tally = Tally()
