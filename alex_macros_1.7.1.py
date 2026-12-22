@@ -33,9 +33,10 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "1.7"
+VERSION = "1.7.1"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("1.7.1", ["The small bar shows its text again and sits where it covers nothing important."]),
     ("1.7", ["New look: Sakura. Pick it in Settings, or let it follow the season.",
              "Smart timing: it measures how fast the game answers you and sets its own speed. Better on bad ping, quicker on good ping.",
              "Lighter on your PC, and the window no longer lags when you move it.",
@@ -2178,9 +2179,11 @@ class App(tk.Tk):
         S = self.S
         w, h = int(330 * S), int(46 * S)
         rect = self.get_rect() if IS_WIN else None
-        x, y = (rect[1] + (rect[3] - w) // 2, rect[2] + int(6 * S)) if rect else ((self.winfo_screenwidth() - w) // 2, 8)
+        # top left, right of Roblox's own buttons: the one spot where the game never shows anything the macro reads
+        x, y = (rect[1] + max(int(.075 * rect[3]), 110), rect[2] + int(3 * S)) if rect else (self.winfo_screenwidth() // 8, 4)
         self.back_to = (self.winfo_x(), self.winfo_y())
         self.small, self.small_key, self.page, self.page_open = (w, h), None, None, False
+        self.canvas.place(x=0, y=0, width=w, height=h)
         self.attributes("-topmost", True)
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.draw_small()
@@ -2190,6 +2193,7 @@ class App(tk.Tk):
             return
         self.small = None
         self.attributes("-topmost", False)
+        self.canvas.place(x=0, y=0, width=self.scene.W, height=self.scene.H)
         self.canvas.configure(image=self.photo)
         self.geometry(f"{self.scene.W}x{self.scene.H}+{self.back_to[0]}+{self.back_to[1]}")
         self.hud_key = None
@@ -2623,7 +2627,7 @@ class App(tk.Tk):
             self.text(d, 28, y + 16, f"{n.split(':')[0]}, {r['won']} won" + (f", {r['lost']} lost" if r["lost"] else "") + f", {span_long(r['secs'])}",
                       11.5, SOFT, anchor="lm", shadow=False)
         if not rate:
-            self.text(d, 28, top, "Turn on the Side farm to compare stages.", 13.5, SOFT, anchor="lm", shadow=False)
+            self.text(d, 28, top, "Your side farm results show up here.", 13.5, SOFT, anchor="lm", shadow=False)
 
     TINT = [(92, 200, 110), (232, 84, 84), (178, 98, 236)]  # the game's colours for Easy, Hard, Nightmare
 
