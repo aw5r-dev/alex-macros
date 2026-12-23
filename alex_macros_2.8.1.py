@@ -35,9 +35,15 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.7.1"
+VERSION = "2.8.1"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.8.1", ["Collects your finished quests, missions and free Battlepass rewards by itself, with Trait Crystals in them.",
+             "It only presses a green Claim All. It never buys or spends anything.",
+             "Farming all day? It goes to the lobby now and then, so quest rewards don\'t run out."]),
+    ("2.7.2", ["Best stage and Side farm don't get stuck on a page they don't know anymore: they close it and carry on.",
+             "Reads the menus better on 1080p and smaller screens.",
+             "Reports show the screen where it got stuck, so problems get fixed faster."]),
     ("2.7.1", ["Phone setup is much easier: press Open phone control on our Discord, copy the link, and the app connects by itself.",
              "You link once and it stays that way, also after End session.",
              "Open with my PC: the app starts asleep with Windows, so your phone always reaches it. Alerts, then Phone."]),
@@ -107,6 +113,8 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.8.1": "It now picks up your **finished quests, missions and free Battlepass rewards** by itself, and those have Trait Crystals in them. It only presses the green Claim All and never spends anything. You can switch it off in Settings > More.",
+    "2.7.2": "**Find my best stage** and **Side farm** could get stuck before they even opened the stage menu. They now close a page they don't know and carry on, and reports show exactly where it went wrong.",
     "2.7.1": "**Phone control is now easy to set up.** Go to the phone-control channel here, press **Open phone control** and copy the link. The app connects by itself, and it stays linked for good.",
     "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
            "It also collects your **free login rewards** and never spends anything.",
@@ -650,6 +658,38 @@ class Vision:
         chap = [y for t, x, y in ws if self.near_word(t, "chapters", .85)]
         return bool(chap) and any(t.startswith(kind) and "challenge" not in t and len(t) > len(kind) + 3 and y > chap[0] for t, x, y in ws)
 
+    def claim_all(self, fr):
+        """The green Claim All button (x, y), or None if there is nothing to claim. Grey means everything is claimed."""
+        for ws in (self.words(fr), None):
+            ws = self.words_in(fr, .45, .6, 1, 1, 1300) if ws is None else ws
+            for t, x, y in ws:
+                if re.fullmatch(r".?c[il1]?[ao]imall\d{0,3}", re.sub("^cld", "cla", t)):
+                    h, w = max(6, int(.022 * fr.h)), int(.045 * fr.h)
+                    a = fr.rgb[max(0, int(y - fr.oy) - h):int(y - fr.oy) + h, max(0, int(x - fr.ox) - 2 * w):int(x - fr.ox) + 2 * w].astype(np.int16)
+                    if a.size and float(((a[..., 1] > 110) & (a[..., 1] - a[..., 0] > 60) & (a[..., 1] - a[..., 2] > 50)).mean()) > .3:
+                        return x, y
+        return None
+
+    @staticmethod
+    def badge(fr, x, y):
+        """Does the lobby button with its name at this spot have the game's red mark at its top left corner?"""
+        h, x, y = fr.h, x - fr.ox, y - fr.oy
+        x0, y0 = max(0, int(x - .075 * h)), max(0, int(y - .105 * h))
+        a = fr.rgb[y0:max(y0 + 1, int(y - .04 * h)), x0:max(x0 + 1, int(x - .015 * h))].astype(np.int16)
+        if min(a.shape[:2]) < 8:
+            return False
+        red = ((a[..., 0] > 160) & (a[..., 0] - a[..., 1] > 85) & (a[..., 0] - a[..., 2] > 75) & (a[..., 1] < 125)).astype(np.uint8)
+        red = cv2.morphologyEx(red, cv2.MORPH_CLOSE, np.ones((3, 3) if h < 1200 else (5, 5), np.uint8))
+        n, lab, st, _ = cv2.connectedComponentsWithStats(red, connectivity=8)
+        for i in range(1, n):
+            bx, by, bw, bh, area = st[i]
+            if not (.016 * h < bw < .046 * h and .75 < bw / max(1, bh) < 1.34 and area > .34 * bw * bh):
+                continue
+            c = a[by:by + bh, bx:bx + bw]
+            if (c[bh // 5:bh - bh // 5, bw // 3:bw - bw // 3].min(axis=2) > 175).mean() > .05:  # the white ! in it
+                return True
+        return False
+
     def party(self, fr, fast=True):
         """The Party screen shown after Create Room in the lobby: returns its Start button or None.
         'Leave Party' must be there too, so the green in-match 'Stage' button is never mistaken for Start."""
@@ -761,13 +801,19 @@ class Vision:
         g = fr.rgb[:int(.5 * fr.h), x0:].min(axis=2)
         if k < 1:
             g = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-        best = (0.0, 0, 0)
-        for size in np.arange(.80, 1.13, .04):
-            z = size * fr.h * k / 819
-            t = cv2.resize(self._pay["pop_x"], None, fx=z, fy=z, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_CUBIC)
-            v, at = self._like(g, t)
-            if v > best[0]:
-                best = (v, at[0] + t.shape[1] / 2, at[1] + t.shape[0] / 2)
+        best, top = (0.0, 0, 0), 1.0
+
+        def test(sizes):
+            nonlocal best, top
+            for size in sizes:
+                z = size * fr.h * k / 819
+                t = cv2.resize(self._pay["pop_x"], None, fx=z, fy=z, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_CUBIC)
+                v, at = self._like(g, t)
+                if v > best[0]:
+                    best, top = (v, at[0] + t.shape[1] / 2, at[1] + t.shape[0] / 2), size
+
+        test(np.arange(.64, 1.7, .05))  # the game's own UI Size setting makes it anything from small to huge
+        test((top - .025, top + .025))
         return (fr.ox + x0 + best[1] / k, fr.oy + best[2] / k) if best[0] > .87 else None
 
     def popup(self, fr):
@@ -778,8 +824,8 @@ class Vision:
                 return "Welcome back", (x, y)
         if any(self.near_word(t, k, .85) for t, _, _ in ws for k in ("chapters", "leaveparty", "tournament", "ultimate", "choosestage", "returntolobby")):
             return None  # a normal screen of the game
-        x = self.find_x(fr)
-        if x and not self.read_button(fr, "play"):  # What's New, rewards and whatever else they add: all have the same X
+        x = None if self.read_button(fr, "play") else self.find_x(fr)
+        if x:  # What's New, rewards and whatever else they add: all have the same X
             return ("What's New" if any(self.near_word(t, "showonlogin", .85) for t, _, _ in ws) else "Rewards" if any("rewards" in t for t, _, _ in ws) else "pop-up"), x
         return None
 
@@ -804,7 +850,7 @@ class Vision:
             return "party"
         if has("choosestage"):
             return "end"
-        if has("tournament", "challenges"):
+        if sum(has(k) for k in ("tournament", "challenges", "legendstages", "raids", "progressivegamemode", "competitivegamemode", "rewardgamemode", "joinparty")) >= 3 and not has("chapters"):
             return "modes"
         if has("thissession") or has("stageboss") or has("close", "team", "ultimate"):
             return "panel"
@@ -1164,7 +1210,7 @@ class Vision:
         """Find a button by reading its label. Returns (x, y) or None."""
         want, others = self.BUTTONS[which]
         ws = self.words(fr)
-        if any(not any(t.endswith(o) for t, _, _ in ws) for o in others):
+        if any(not any(t.endswith(o) or (len(o) > 7 and self.near_word(t, o, .85)) for t, _, _ in ws) for o in others):
             return None
         for t, x, y in ws:
             if t == want or (len(t) == len(want) + 1 and t[1:] == want):  # an icon can be read as one extra letter
@@ -3098,6 +3144,8 @@ class App(tk.Tk):
                     b = io.BytesIO()
                     pic.save(b, "JPEG", quality=88)
                     z.writestr("game.jpg", b.getvalue())
+                if getattr(self, "_stuck_pic", None):  # what the game showed when it got stuck
+                    z.writestr("stuck.jpg", self._stuck_pic)
             for old in sorted(folder.glob("AlexMacros_report_*.zip"))[:-5]:
                 old.unlink(missing_ok=True)
             note = "Saved. Drop the newest file into a ticket."
@@ -3570,7 +3618,7 @@ class App(tk.Tk):
             button("weekly", 306, 91, 392, 125, "Weekly", q["weekly"])
             label(150, "Open Roblox again", "When it crashes or closes by itself")
             switch("reopen", 158, q["reopen"])
-            label(192, "Free login rewards", "Presses Claim All for you. Never spends anything")
+            label(192, "Free rewards", "Login, quests, missions, Battlepass. Never spends")
             switch("gifts", 200, q["gifts"])
             label(234, "Wait in the AFK Chamber", "Earns between sets when the side farm is off")
             switch("chamber", 242, q["chamber"])
@@ -4589,9 +4637,9 @@ class App(tk.Tk):
         own = getattr(self, "_own", None)
         if own and not self.small and self.running() and own[0] < x + w and own[0] + own[2] > x and own[1] < y + h and own[1] + own[3] > y:
             self._cover = getattr(self, "_cover", None) or time.time()
-            if time.time() - self._cover > 8:  # someone opened this window over the game: it hides the buttons
+            if time.time() - self._cover > 4:  # someone opened this window over the game: it hides the buttons
                 self._cover = None
-                self.log("This window was covering the game, so it moved out of the way")
+                self.log("This window was covering the game, so it moved out of the way. It can't read the menus behind itself")
                 self.ui(self.shrink if self.set["small"] else self.iconify)
                 time.sleep(0.8)
         else:
@@ -4889,6 +4937,35 @@ class App(tk.Tk):
     # moved to another device, kicked by the game, same account twice, banned: going back in by itself would be wrong
     STAY_OUT = {"264", "267", "268", "273", "600"}
 
+    def lost(self, fr, known=False):
+        """A screen that isn't in the list. Closes it if it can, and keeps a picture for the report. True if it clicked something."""
+        if known:
+            self._lost_at, self._lost_said = None, False
+            return False
+        now = time.time()
+        at = self._lost_at = getattr(self, "_lost_at", None) or now
+        if now - at > 14 and not getattr(self, "_lost_said", False):
+            self._lost_said = True
+            seen = " ".join(dict.fromkeys(t for t, _, _ in self.vis.words(fr) if len(t) > 2 and not t.isdigit()))[:220]
+            self.log("On a screen it doesn't know. Words on it: " + (seen or "none"))
+            try:
+                pic = Image.fromarray(fr.rgb)
+                pic.thumbnail((1920, 1080))
+                b = io.BytesIO()
+                pic.save(b, "JPEG", quality=85)
+                self._stuck_pic = b.getvalue()
+            except Exception:
+                pass
+        if now - at < 7 or now - getattr(self, "_lost_try", 0) < 6:
+            return False
+        self._lost_try = now
+        way = next(((x, y) for want in ("back", "close") for t, x, y in self.vis.words(fr) if t == want or t[1:] == want), None) or self.vis.find_x(fr)
+        if way:
+            self.log("Closing a page it doesn't know")
+            focus_window(self.need_rect()[0])
+            self.click(*way[:2])
+        return bool(way)
+
     def go_lobby(self, limit=150):
         """To the lobby from wherever the game is. Returns the screen it ended on: lobby, afk or None."""
         t0 = time.time()
@@ -4910,6 +4987,7 @@ class App(tk.Tk):
                 self.tap(fr, "back")
             elif self.kicked(self.vis.words(fr)):
                 raise Dropped()
+            self.lost(fr, at is not None)
             self.pause(1.6)
         return None
 
@@ -5063,6 +5141,77 @@ class App(tk.Tk):
             self.log("Collected your free login reward" + ("s" if got > 1 else ""))
             self.step("Collected your free login reward" + ("s" if got > 1 else ""))
         return True
+
+    # what to press in the lobby, on which side it is, and two words that prove the right page opened
+    FREE = {"Quests": ("quests", 0, ("unittrials", "weekly")), "Missions": ("missions", 0, ("beginner", "advanced")),
+            "Battlepass": ("battlepass", 1, ("unlockpremium", "passlevel"))}
+
+    def take_free(self, fr):
+        """In the lobby: finished quests, missions and the free row of the Battlepass. Opens only what has the game's red mark, and presses
+        only a green Claim All. The buttons that cost something are never touched. Returns True if it opened a page."""
+        if not self.set["gifts"] or time.time() < getattr(self, "_free_at", 0):
+            return False
+        near, did = self.vis.near_word, False
+        for name, (word, side, proof) in self.FREE.items():
+            icon = next(((x, y) for t, x, y in self.vis.words(fr) if near(t, word, .84) and ((x > fr.ox + .85 * fr.w) if side else (x < fr.ox + .2 * fr.w))), None)
+            seen = self.__dict__.setdefault("_free_seen", {})
+            if not icon or not self.vis.badge(fr, *icon) and time.time() - seen.get(name, 0) < 8 * 3600:  # no red mark: look only now and then
+                continue
+            seen[name] = time.time()
+            did = True
+            self.log(f"Looking for free rewards: {name}")
+            self.set_screen(f"Collecting: {name}")
+            self.click(*icon)  # on its name: the player list can hang over the top half of the Battlepass button
+            here = lambda f: any(near(t, p, .84) for p in proof for t, _, _ in self.vis.words(f))  # noqa: B023,E731
+            if not self.until(here, 8, 1.0):
+                self.close_popup(self.frame())
+                fr = self.frame()
+                continue
+            got = 0
+            for _ in range(4):
+                fr = self.frame()
+                ws = self.vis.words(fr)
+                if any(t in ("cancel", "notnow") for t, _, _ in ws):  # a question it didn't ask for: always no
+                    self.tap(fr, "cancel", "notnow")
+                    break
+                b = self.vis.claim_all(fr) if here(fr) else None
+                if not b:
+                    if here(fr):
+                        break
+                    self.close_popup(fr)  # a page that shows what you got
+                    self.pause(1.2)
+                    continue
+                self.click(*b)
+                got += 1
+                self.pause(2.5)
+            if got:
+                self.log(f"Collected your free rewards: {name}")
+                self.step(f"Collected your free rewards: {name}")
+            for _ in range(4):
+                fr = self.frame()
+                if self.vis.place(fr) == "lobby":
+                    break
+                x = self.vis.find_x(fr)
+                if x:
+                    self.click(*x[:2])
+                self.pause(1.5)
+        self._free_at = time.time() + 2 * 3600
+        return did
+
+    def free_trip(self):
+        """Farming for hours never passes the lobby, and quests run out every day: go there now and then to collect."""
+        left = self.timer_left()
+        if not self.set["gifts"] or time.time() < getattr(self, "_free_at", 0) + 2 * 3600 or left is None or left < 600:
+            return
+        self._free_at = time.time() - 1
+        self.log("Going to the lobby for your free rewards")
+        if self.go_lobby(90) == "lobby":
+            self.pause(1.5)
+            for take in (self.take_gifts, self.take_free):
+                fr = self.frame()
+                if self.vis.place(fr) == "lobby":
+                    take(fr)
+        self._free_at = max(self._free_at, time.time() + 1800)
 
     def reopen(self):
         """Roblox closed while the macro runs: open the game again and carry on."""
@@ -5258,7 +5407,7 @@ class App(tk.Tk):
                     self.step("Opening the half-hourly challenges")
                 else:
                     nav = self.button(fr, "play")
-                    if nav and getattr(fr, "_words", None) and not self.vis.popup(fr) and self.take_gifts(fr):
+                    if nav and getattr(fr, "_words", None) and not self.vis.popup(fr) and (self.take_gifts(fr) or self.take_free(fr)):
                         last_nav, t0 = 0, time.time()
                         continue
                     if nav:
@@ -5282,6 +5431,7 @@ class App(tk.Tk):
             if not title and time.time() - t0 > 12 and time.time() - looked > 12:  # started in the middle of a match
                 looked = time.time()
                 at = self.vis.place(fr)
+                self.lost(fr, at is not None or self.kicked(self.vis.words(fr)))
                 busy = busy or (looked if at in ("match", "panel") else 0)
                 if at not in ("match", "panel"):
                     busy = 0
@@ -5685,7 +5835,7 @@ class App(tk.Tk):
         rows, n, t0, level = [], 0, time.time(), 2
         for mode in STAGES:
             if not self.open_stages(mode):
-                raise FarmError("couldn't open the stage menu")
+                raise FarmError("couldn't open the stage menu" + (", the game shows a page it doesn't know" if getattr(self, "_lost_said", False) else ""))
             if not self.until(lambda f: self.vis.stage_menu(f, STAGES[mode]["maps"]), 15, 1.0):  # noqa: B023
                 raise FarmError("couldn't read the stage menu")
             names = self.vis.new_maps(self.frame(), STAGES[mode]["maps"])
@@ -5816,12 +5966,18 @@ class App(tk.Tk):
 
     def open_stages(self, mode, limit=75):
         """Get to the Story or Legend menu from wherever the game is."""
-        t0 = time.time()
+        t0, was, self._lost_at = time.time(), 0, None
         while time.time() - t0 < limit:
             fr = self.frame()
             at = self.vis.place(fr)
             if at is None and self.kicked(self.vis.words(fr)):
                 raise Dropped()
+            if at != was:  # so a report shows where it got stuck
+                was = at
+                focus_window(self.need_rect()[0])
+                if self.only_scan and at:
+                    self.log(f"Opening the {mode} stages, now on: {at}")
+            self.lost(fr, at is not None)
             if at == mode:
                 return True
             if at in ("challenge", "Story", "Legend"):
@@ -6008,6 +6164,7 @@ class App(tk.Tk):
     def side_farm(self):
         """Play the chosen stage until the half-hourly challenges come back. Returns False if it couldn't."""
         self.set_state("farm")
+        self.free_trip()
         self.set_screen("Opening it")
         if self.aim != "mine":
             try:
@@ -6045,7 +6202,7 @@ class App(tk.Tk):
 
         def start():
             if not self.open_stages(job["farm_mode"]):
-                raise FarmError("couldn't open the stage menu")
+                raise FarmError("couldn't open the stage menu" + (", the game shows a page it doesn't know" if getattr(self, "_lost_said", False) else ""))
             if not self.pick_stage():
                 raise FarmError("couldn't pick that stage. It may still be locked in your game")
             if not self.enter_stage():
