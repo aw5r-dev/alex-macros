@@ -19,6 +19,7 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import subprocess
 import urllib.request
 from email.utils import parsedate_to_datetime
 import webbrowser
@@ -34,9 +35,11 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.3"
+VERSION = "2.4"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.4", ["End session button on your phone: it stops the macro, closes Roblox and the app, and removes your phone channel.",
+             "Or let it leave your account in the AFK Chamber, so it keeps earning while the app is closed."]),
     ("2.3", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
              "START opens Roblox by itself when it is closed.",
              "It closes the pages that cover the lobby after joining: Welcome back, What's New, rewards, and any other with an X."]),
@@ -82,6 +85,8 @@ SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what o
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.4": "New on your phone: **End session**. It stops the macro and asks what to do with your account: close Roblox, or **leave you in the AFK Chamber** to keep earning. "
+           "Then it closes the app and removes your phone channel. New here? Type **/phone** to link your phone.",
     "2.3": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
            "**START** also opens Roblox by itself when it's closed. New here? Type **/phone** to link your phone.",
     "2.1": "**Start** on your phone now does everything: if Roblox is closed, it opens it, joins Anime Incursion and starts the macro. "
@@ -177,6 +182,54 @@ def game_click(x, y, move_time=0.2):
     _send_mouse(0x0002)  # left down
     time.sleep(0.1)
     _send_mouse(0x0004)  # left up
+
+
+KEYS = {"w": (0x11, 0), "e": (0x12, 0), "left": (0x4B, 1), "right": (0x4D, 1)}  # keyboard positions: games read these, not letters
+
+
+class _KEYIN(ctypes.Structure):
+    _fields_ = [("vk", ctypes.c_ushort), ("scan", ctypes.c_ushort), ("flags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("extra", ctypes.c_size_t),
+                ("pad", ctypes.c_ulong * 2)]
+
+
+class _KEYINPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_ulong), ("u", type("_KU", (ctypes.Union,), {"_fields_": [("ki", _KEYIN), ("room", ctypes.c_size_t * 4)]}))]
+
+
+def game_key(name, seconds=.12):
+    """Hold a key down in the game."""
+    if not IS_WIN:
+        pyautogui.keyDown(name)
+        time.sleep(seconds)
+        pyautogui.keyUp(name)
+        return
+    scan, far = KEYS[name]
+
+    def send(up):
+        i = _KEYINPUT()
+        i.type, i.ki.scan, i.ki.flags = 1, scan, 8 | far | (2 if up else 0)
+        user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(i))
+
+    send(False)
+    try:
+        time.sleep(seconds)
+    finally:
+        send(True)
+
+
+def close_roblox():
+    """Close the game's window. Asking nicely only brings up a question, so end that one program."""
+    pids = set()
+    for c in window_candidates():
+        if c["cls"] == "WINDOWSCLIENT" and c["title"] == "Roblox":
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(wintypes.HWND(c["hwnd"]), ctypes.byref(pid))
+            if pid.value:
+                pids.add(pid.value)
+    for p in pids:
+        subprocess.run(["taskkill", "/PID", str(p), "/F"], creationflags=0x08000000, capture_output=True, timeout=15)
+    return bool(pids)
 
 
 def game_scroll(x, y, notches):
@@ -640,6 +693,8 @@ class Vision:
             return "challenge"
         ws = [w for w, _, _ in self.words(fr)]
         has = lambda *q: all(any(self.near_word(w, k) for w in ws) for k in q)  # noqa: E731
+        if has("obtainedrewards", "returntolobby") or (has("afkchamber", "returntolobby") and not has("choosestage")):
+            return "afk"
         if self.popup(fr):
             return "popup"
         if has("chapters") and (has("createroom") or has("difficultymeter")):
@@ -1647,7 +1702,7 @@ class Phone:
     """Buttons on the player's phone. The Discord bot writes what was pressed into one message in a private channel;
     this reads that message every few seconds, does it, and writes back how things are going."""
     URL = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,22}/[\w-]{30,120}/messages/\d{15,22}$")
-    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|off)):([0-9a-f]{8})`")
+    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|off)|end-(?:close|afk)):([0-9a-f]{8})`")
 
     def __init__(self, app):
         self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
@@ -1660,7 +1715,8 @@ class Phone:
 
     BUTTONS = [{"type": 1, "components": [{"type": 2, "style": 3, "label": "Start", "emoji": {"name": "\u25b6\ufe0f"}, "custom_id": "phone:start"},
                                           {"type": 2, "style": 4, "label": "Stop", "emoji": {"name": "\u23f9\ufe0f"}, "custom_id": "phone:stop"},
-                                          {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"}]},
+                                          {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"},
+                                          {"type": 2, "style": 2, "label": "End session", "emoji": {"name": "\U0001f3c1"}, "custom_id": "phone:end"}]},
                {"type": 1, "components": [{"type": 3, "custom_id": "phone:farm", "placeholder": "Side farm", "options": [
                    {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("off", "Off"))]}]}]
 
@@ -1695,7 +1751,7 @@ class Phone:
                 e = {"description": f"`{before[1]}` {before[0]}", "color": Discord.GOLD}
                 if before[2]:
                     e["image"] = {"url": "attachment://game.jpg"}
-                self.call("PATCH", {"embeds": [e], "components": [], **({} if m else {"content": ""})}, url=old + "?with_components=true")
+                self.call("PATCH", {"embeds": [e], "components": [], **({"content": ""} if said and not m else {})}, url=old + "?with_components=true")
                 keep.append(mid)
             else:
                 self.call("DELETE", url=old)
@@ -1758,6 +1814,15 @@ class Phone:
                 return "Roblox isn't open, or it is minimized. Press Start to open it.", None
             pic = a.game_photo()
             return ("Here is your game." if pic else "Couldn't take a picture right now."), pic
+        if a.ending:
+            return "It is ending your session. That can take a minute or two.", None
+        if what.startswith("end-"):
+            if what == "end-afk" and pc_locked():
+                return "Your PC is on the lock screen, so it can't walk to the AFK Chamber. Nothing was closed.", None
+            a.ending = True
+            a.log("Ending the session from your phone")
+            threading.Thread(target=a.end_session, args=(what == "end-afk",), daemon=True).start()
+            return "Ending your session. The last steps show up here.", None
         if what in ("start", "stop"):
             if what == "stop" and a.opening:
                 a.opening = False
@@ -1851,6 +1916,20 @@ class Phone:
         """What has to change before the message is written again: not every second of a countdown."""
         c = self.card()
         return re.sub(r"\d+:\d\d", "", c["title"] + c["description"]) + str(c["fields"])
+
+    def finish(self):
+        """Everything is done: send what is left, ask the bot to remove the channel, and forget the link."""
+        t0 = time.time()
+        while not self.notes.empty() and time.time() - t0 < 25:
+            self.wake.set()
+            time.sleep(.3)
+        time.sleep(2.0)
+        link, self.app.set["phone"], self.app.set["phone_old"] = self.link(), "", []
+        try:
+            self.call("POST", {"content": "`phone:done`", "allowed_mentions": {"parse": []}, "flags": 4096}, url=link.split("/messages/")[0] + "?wait=true")
+        except Exception:
+            pass
+        self.app.save_settings()
 
     def bye(self):
         if self.link() and self.ok:
@@ -2604,7 +2683,7 @@ class App(tk.Tk):
         self.apply_look()
 
         self.discord = Discord(self.set, self.log)
-        self.opening = False
+        self.opening = self.ending = False
         self.phone = Phone(self)
 
         # what the window shows
@@ -3034,6 +3113,8 @@ class App(tk.Tk):
             return clock or "All done", "until new challenges" if clock else "waiting for new challenges"
         if self.mode == "search":
             return "Looking", "Open the Challenge screen in the game"
+        if self.mode == "afk":
+            return "Ending", "Going to the AFK Chamber"
         if self.mode == "open":
             return "Opening Roblox", "Joining Anime Incursion"
         if self.mode == "start":
@@ -3683,7 +3764,9 @@ class App(tk.Tk):
                 self.drop = None
             return
         if n == "go":
-            if self.opening:
+            if self.ending:
+                self.stop_evt.set()
+            elif self.opening:
                 self.opening = False
             elif IS_WIN and not self.running() and not window_candidates():  # Roblox is closed: open it first
                 self.log("Roblox is closed. Opening it")
@@ -3974,7 +4057,7 @@ class App(tk.Tk):
         os._exit(0)
 
     def on_key(self, key):
-        if key == keyboard.Key.f8 and self.running():
+        if key == keyboard.Key.f8 and (self.running() or self.ending):
             self.stop_evt.set()
             self.log("F8 pressed, stopping")
 
@@ -4369,9 +4452,130 @@ class App(tk.Tk):
     # moved to another device, kicked by the game, same account twice, banned: going back in by itself would be wrong
     STAY_OUT = {"264", "267", "268", "273", "600"}
 
+    def go_lobby(self, limit=150):
+        """To the lobby from wherever the game is. Returns the screen it ended on: lobby, afk or None."""
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            fr = self.frame()
+            at = self.vis.place(fr)
+            if at in ("lobby", "afk"):
+                return at
+            if at == "popup":
+                self.close_popup(fr)
+            elif at in ("match", "panel"):
+                self.leave_match()
+            elif at == "end":
+                self.tap(fr, "returntolobby")
+                self.pause(4)
+            elif at == "party":
+                self.tap(fr, "leaveparty")
+            elif at in ("challenge", "Story", "Legend", "modes"):
+                self.tap(fr, "back")
+            elif self.kicked(self.vis.words(fr)):
+                raise Dropped()
+            self.pause(1.6)
+        return None
+
+    def go_afk(self, limit=170):
+        """Walk to the AFK Chamber in the lobby and step in. Returns True once it is inside."""
+        at = self.go_lobby()
+        if at != "lobby":
+            return at == "afk"
+        self.pause(1.5)
+        t0, lost, pressed = time.time(), 0, 0
+        while time.time() - t0 < limit:
+            fr = self.frame()
+            ws = self.vis.words(fr)
+            at = self.vis.place(fr)
+            if at == "afk":
+                return True
+            if at == "popup":
+                self.close_popup(fr)
+                continue
+            focus_window(self.need_rect()[0])
+            if any(self.vis.near_word(t, "joinafk", .8) for t, _, _ in ws) and pressed < 6:
+                pressed += 1
+                self.log("Stepping into the AFK Chamber")
+                game_key("e", .25)
+                if self.until(lambda f: self.vis.place(f) == "afk", 28, 1.5):
+                    return True
+                continue
+            sign = [(x, y) for t, x, y in ws if "afk" in t and y < fr.oy + .62 * fr.h]
+            if sign:
+                # how far to turn: the picture is 70 degrees high
+                turn = np.degrees(np.arctan((sign[0][0] - fr.ox - fr.w / 2) / (.714 * fr.h)))
+                lost = 0
+                if abs(turn) > 3:
+                    game_key("left" if turn < 0 else "right", min(.7, max(.03, abs(turn) / 95)))
+                game_key("w", .9 if abs(turn) < 25 else .5)
+            elif lost == 0:  # the sign is up front on the left when you arrive, sometimes behind another player
+                game_key("left", .33)
+                game_key("w", .8)
+                lost = 1
+            else:  # look around
+                lost += 1
+                game_key("left", .45)
+                if lost % 9 == 0:
+                    game_key("w", .8)
+            self.pause(.35)
+        return False
+
+    def end_session(self, afk):
+        """End from the phone: stop the macro, close the game or leave the player in the AFK Chamber, then close this app."""
+        self.ending = True
+        try:
+            self.opening = False
+            if self.running():
+                self.stop_evt.set()
+                for _ in range(300):
+                    if not self.running():
+                        break
+                    time.sleep(.2)
+                time.sleep(1.0)
+            if afk:
+                self.stop_evt.clear()
+                self.speed = SPEEDS[self.set["speed"]] or self.pace()
+                self._screen_mode = False
+                self.ui(self.iconify)
+                self.set_state("afk")
+                self.step("Going to the AFK Chamber", pic=False)
+                there, why = False, "it didn't find the way there"
+                try:
+                    if not self.in_game(True):
+                        why = "Anime Incursion isn't open"
+                    else:
+                        there = self.go_afk()
+                except Dropped:
+                    why = "Roblox was disconnected"
+                except (Stopped, pyautogui.FailSafeException):
+                    why = "it was stopped on the PC"
+                except Exception as e:  # noqa: BLE001
+                    why = str(e) or type(e).__name__
+                if not there:
+                    self.log(f"AFK Chamber: {why}")
+                    self.step(f"\u26a0\ufe0f Couldn't get into the AFK Chamber: {why}. Nothing was closed. Press End session to try again.", loud=True)
+                    return
+                self.step("You're in the AFK Chamber. Closing the app", loud=True)
+            else:
+                closed = close_roblox() if IS_WIN else True
+                time.sleep(1.5)
+                self.step("Roblox is closed. Closing the app" if closed else "Roblox was already closed. Closing the app", loud=True, pic=False)
+            self.phone.finish()
+            self.ui(self.on_close)
+        finally:
+            self.ending = False
+            self.stop_evt.clear()
+            self.ui(lambda: self.mode == "afk" and (setattr(self, "mode", "idle"), self.deiconify()))
+
     def close_popup(self, fr):
         """Close what the game puts over the lobby after joining."""
         p = self.vis.popup(fr)
+        if not p and self.vis.place(fr) == "afk":  # still in the AFK Chamber from last time
+            self.log("Leaving the AFK Chamber")
+            self.step("Leaving the AFK Chamber")
+            self.tap(fr, "returntolobby")
+            self.pause(6)
+            return True
         if not p:
             return False
         self.log(f"Closing the {p[0]} page")
@@ -4932,7 +5136,7 @@ class App(tk.Tk):
                 self.tap(fr, "story" if mode == "Story" else "legendstages")
             elif at == "lobby":
                 self.click(*self.vis.read_button(fr, "play"))
-            elif at == "popup":
+            elif at in ("popup", "afk"):
                 self.close_popup(fr)
             elif at == "end":
                 self.press_choose_stage(self.vis.read_button(fr, "choose"))
