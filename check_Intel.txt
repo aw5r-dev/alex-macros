@@ -1,5 +1,9 @@
 SELFTEST OK: (resetsin 12:34)
 signature complete
+Python here trusts no site, like on a player's Mac
+alex_macros_3.0.py
+state.json
+{"next": ["3.0", "7245b662f16dac8b68e99ae4e92259fe14bee8c035ae3104f26c62ad335a5f61"], "trying": 0, "good": ["3.0", "7245b662f16dac8b68e99ae4e92259fe14bee8c035ae3104f26c62ad335a5f61"]}
 opens and stays open on 15.8.3 x86_64
-3f82e7c9e0ef1c1609cccd7ba357b4cba9e39d41906d91476121588b9825cbc5  Alex_Macros_Mac_Intel.dmg
-127299475 bytes
+1faf5d79eeef45ea6afa5c8bd8c12772e79aa69157409e38d44ff0a3225645ec  Alex_Macros_Mac_Intel.dmg
+128506550 bytes
