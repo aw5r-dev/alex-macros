@@ -34,12 +34,12 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.2"
+VERSION = "2.3"
 # newest first; shown inside the app after an update
 CHANGES = [
-    ("2.2", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
+    ("2.3", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
              "START opens Roblox by itself when it is closed.",
-             "It closes the Welcome back and What's New pages that covered the lobby after joining."]),
+             "It closes the pages that cover the lobby after joining: Welcome back, What's New, rewards, and any other with an X."]),
     ("2.1", ["Start on your phone now opens Roblox for you. If the game is closed, it joins Anime Incursion by itself and then starts the macro."]),
     ("2.0", ["Control it from your phone. Type /phone on our Discord, paste the link in Alerts, Phone, and get buttons to start, stop, switch the side farm and see your game."]),
     ("1.9", ["Side farm can find the best stage by itself. Choose Most gold or Most gems: it reads what every map pays and your best times, then farms the winner.",
@@ -82,7 +82,7 @@ SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what o
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
-    "2.2": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
+    "2.3": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
            "**START** also opens Roblox by itself when it's closed. New here? Type **/phone** to link your phone.",
     "2.1": "**Start** on your phone now does everything: if Roblox is closed, it opens it, joins Anime Incursion and starts the macro. "
            "Your PC has to be on and unlocked, with the app open. New here? Type **/phone** to link your phone.",
@@ -603,15 +603,35 @@ class Vision:
     def near_word(t, want, cut=.78):
         return t == want or (abs(len(t) - len(want)) <= 3 and difflib.SequenceMatcher(None, t, want).ratio() >= cut)
 
+    def find_x(self, fr):
+        """The game's own close button: a white X with a dark edge, at the top right of its pages."""
+        if "pop_x" not in self._pay:
+            self._pay["pop_x"] = np.array(Image.open(io.BytesIO(base64.b64decode(ASSETS["pop_x"]))).convert("L"))
+        k = min(1.0, 819 / fr.h)
+        x0 = int(.45 * fr.w)
+        g = fr.rgb[:int(.5 * fr.h), x0:].min(axis=2)
+        if k < 1:
+            g = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        best = (0.0, 0, 0)
+        for size in np.arange(.80, 1.13, .04):
+            z = size * fr.h * k / 819
+            t = cv2.resize(self._pay["pop_x"], None, fx=z, fy=z, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_CUBIC)
+            v, at = self._like(g, t)
+            if v > best[0]:
+                best = (v, at[0] + t.shape[1] / 2, at[1] + t.shape[0] / 2)
+        return (fr.ox + x0 + best[1] / k, fr.oy + best[2] / k) if best[0] > .87 else None
+
     def popup(self, fr):
         """What the game shows over the lobby after joining: (name, where to click) or None."""
         ws = self.words(fr)
         for t, x, y in ws:
             if self.near_word(t, "stayinlobby", .85):  # "Welcome back! You left ... Go back to it?"
                 return "Welcome back", (x, y)
-        for t, x, y in ws:
-            if self.near_word(t, "showonlogin", .85) and y < fr.oy + .2 * fr.h:  # the What's New page: its X is on the right of this switch
-                return "What's New", (min(x + .349 * fr.h, fr.ox + fr.w - .03 * fr.h), y - .002 * fr.h)
+        if any(self.near_word(t, k, .85) for t, _, _ in ws for k in ("chapters", "leaveparty", "tournament", "ultimate", "choosestage", "returntolobby")):
+            return None  # a normal screen of the game
+        x = self.find_x(fr)
+        if x and not self.read_button(fr, "play"):  # What's New, rewards and whatever else they add: all have the same X
+            return ("What's New" if any(self.near_word(t, "showonlogin", .85) for t, _, _ in ws) else "Rewards" if any("rewards" in t for t, _, _ in ws) else "pop-up"), x
         return None
 
     def place(self, fr):
@@ -1456,6 +1476,7 @@ ASSETS = {
     'rain/lights': {'bulbs': [], 'garland': [], 'lanterns': [], 'star': [0, 0], 'hooks': [[70, 382.0], [140, 390.1], [210, 393.0], [280, 390.1], [350, 382.0]]},
     'pay_gem': 'iVBORw0KGgoAAAANSUhEUgAAADgAAAAkCAIAAABT8G6pAAAPoklEQVR42j2YSbNn523eH+CdzvlPd+65my1STVOkLdpinCy88CbDIlnkS/gTeplVFqlKyhWnFNmSTEpiN5vdt+98/9M55x0AZNGMC08Vtr96UAAKoNP/9Hdt2FuXKtQYHJwLHgRp6tnHkDw7NhOtJecyDVmz5u38+dOv/82/+9U3//blz17NurkMQqPMKtP9uCx0bH6etc+y0rAcKBSBy5wMrpkZWXShC2c9lgAgP+r6n9fbt/dh34d2jBpZ0Xl0Hqq42w7n44eb2b0nmrjcLOZPqrlMtWqtQhy87wJVsZJTnNVh9FpMxnz9/uznn3z6t//x5Tff/OKLL/su7Xey3o1ctGvQ5lYhODXNCjUQixBa9EJGhrJm5NA8JJm5aWf+KfEL8C/5+PnR0Q+H7VstFyY7kT3t13Z3Rfkml6G1uLjrrr2akmXN2eDgG0gIBDUFAiIZpJTouDZp0+7f/+f/8Lf/9b/snz8rq8MJdLsZ6r4mhFVMDoTayEAKto8yMjJAATJPmrwRxEGSwk212OTHSyzOeHVC+7fTd7//8e2vs+6OgrhYZDaGReu9xOrLZp+9wAio0oQAMzZAzUwJzeBKbmrlcLWoWRHTF1//8rMvXv3Bxz1s2ufSxPvgECRbK8JGrOTUnKozeAWbCaM5MKLTlaoyYM4XJyVMY266s9XBkVS+fb378fvruwvrWgeK1MwsuZSo8Sjldr/2YsaAkhmDQA7Eah/D+2TsWmlDLpvd7qu/+sXDl5/ci1yMm2tjqxopdilxZZNm1ZyyN3gjr+xFvcCpGUtzLjSCBiiEUL3lVLBQlf3J4enc3P1vxqt/3oc6Xwbm6oM5EhhcEZRpuBxvhq54UQOZMoiMyKBmaqwmQgR1Llp0m2nKpfz5r371+LNPdbGw/SBKIDHzTSBiHfnk4Io5gRcLYkHhlZwZuKgFgmchEohH9phisZhnPqzms/yhbf7vwDdhpUfWslUw4BCZYjPsNO9pyqH5YghEbEIAN3OkDoASG5X9ZB6u76th/vTp8ukTSSHDdiqZfIrJsXcTWVYYnLFXDQqvCEJeOKh5U6VKBK/eCdgAoHFrbgrBDlcHeq3jP474Eadyel12RY1cEHXB9Z77nMtOx8m1kSYvAAO5VYYEmCMwiMkbOSVXiaacm8lXf/EXmrpBdFKrjouCDMmgMCjY4AGn5NS84icJnIGcOJizjo1gIIK5gVxdzJcpzcZ/nDa/Hvr7Jdew0p6i7acsldl5A+3KtCnb3E0DjR4hNBUPhZmZwsDEjp0xsfPwvg5DWPanT59mVUdQAsVESlKsVISCZPDgj90TQMHAChKFGsMIRlahBZTgycUaY/G9m80WcqG7f5nyO1kiRGdulkJF3k6VKEY35Ta2SZ2KLxmDhw8qamwkRmZQA8hMlayZTrU02NmTJ3G5qsYBUKA0URe9AxoIcGASoJpTdQpWI1OYwlQhbEZQuAyGoanP/QJ8cGCZ999N2w/Nt5lnlxIRaU4WexbnyfN+PW7rvvlcMBbsvRlgJiKspmKmpjAzrtQ0JORqXXf0/Fm3XKVuZsyOmMCAAUQAAc7MG3mDB6E1FWWCC0QGaQ1E5DiHQjIZVddxPDnEKq1/s/3ww/20t6P+uJnsWyVvPGuzg6BjGHIbay6Wiw4+Sa17DwNAJmJqUDWFAgYpKpNJU1mdnT54+ZJD7FLvmFnACnb2cao7g1M4tY+gjsgxyBmZmYMpVahAOVrf+37R+2WgVacMra6x4QC2bGMZNI8pOieh57S7wna9G9skENGRXWnTzgMEIphCDKZmUFAzySYlj5a6009fHj96qIblfLlwflA4A5vxT4jkzP7/HoJjOEcmUk2YlRNPMElpdpzSife9nybKa6Wmy1f9y+VDuTTbULkfx7u2H/JcDjy78Wq3noYKCo4aVcMobe9BBDOI2E9mkkArSbNmU41npwfPn1KIbRyXM98zRf1p5TgD4yM0nBmpaFMzUmgz8WjknevSYunaAdvSXTncr+v6Yt+N8TimgxccvuzwBXRtsvaLmz6fS7gNUx43eT1I866P7NTRqJPUwcMMqmbN1MxMjYxcVYgwYnzw8uXJ48dilmKa9w4Eln+tuH608yMxA0RmJgpwoK7r5jH6matHdO3xdmjnm+3NzUh798Itoqc359ODT/zsTPikcQ1+33WXhm/x4Y83m7w11zETk6XEjlvTwUMNKiBRgQBsMKiqGohPT559+fmjxw9yycddf9B7GBIwb7kRYsWsur6hEwuq3pnvtKKMnmOYyTzpjFuH73f4/dX49v42iy7T4dGqp8FttjZLsQi8FXMZWn0PdxKxQpXSptzTohM2M+kdAm0wejRFa/CgyDIVViwWh+NuANOrn3/6i1c/OzldlOoXjnpPBw5Z9p+6aVskWZ/gQrOezbvJ2i6nRquwePTA992Hgf73e7w7x7vNLmvpMDtkv8zdgfh5Q2fUtrZ9b53vY4oKc8Hnq836d/ftdngYV6GtXEZrnNPsN9PunRs9TCEE5y0rLKpKE4vO+657/uqzs0cP4NhT6rpkzgE4W8wWmFWgA6IRZZsRkpspjomxFz0f2sXNdH6LDzd8szZQWPiYDFEwb7SQNhMERV43qlT61J167oF9Hc9vy/3YI64Y3nwwU9/ds99LnubwUIN5lJU1hUfTvJ3gYnf2/JNnf/Zld/zA5mHmIQN+/Ua+nWofXA1mRKGBR8QRHdksIiasjgk9fvPm/vurzc3omj+RmA4QOnWdaqc1aAkqCUiOYhdaa7sL9EhhiXrThh+abN0szEpvbaDkHPX9nafdsPdz52ECMUCJvGlRE6nVHx4/+Ms/P375iSyCJWxH/PB9efNP73hTTg5XO9tXY1k73oU0BRqniPHoyL765vjpnx28X8tt4633fhmoRh45NXSCqEjWOtJElsAsRAoMkHuECfWt1cvgJ+p81yebGCEyzXxBXbeNwTwMsEq2CV1X6159A9WzR88+/+uv5k9XQ4e3N/rdt/nN726nKztxJzUdbWjbDMO68oYXtWu3lWv7xM9+OT+MyxAPDlXdVBoYTHokFBslsWQayQLMw1itjjnQjNTnUawiXzq+W8ZiiVPnW+PqI7Wg+7bbYldVPExglamRFkOGB/fx7IvPHr/6dPT+/Vp+92b4w5u7adRueZSpfz/V1s3Ix5EzA4F946nrZiePDh49C6lHN/dYk0IJiCEEQlAE4oDgjMxUmrGFzsftrdyd7/cX25T5QVod8LIzjY6T1+zgAwbO67KdLDvHHmZEmjxNwxZdYBfmh8fPvvw6LU/f3cvrq/3l/SiJ04O5Ex72+zy12uZ9jBM70uxUiHZHK334NC2WIOBo7o5mfhItjYJpBHsHb0TwZr6KjZlyse1tOf9+d/3Dze79zQO/OP35ql8FD3WOnCshGjtMNG5029BS5z3ByIiFnXimmVb/4MHnL1/8VZnm19fD3W1Fi8t5JOM2ZeLcHXTb4lMPXTibjIcB4e7kdPb8eVzOwAFPDv126Opkt3vh2rwGMDVBA4phO1C+tu3V9MffrndXe92WbuwfHq5mYRYBIiYPH8knKlQy55t2K8FS5z0RQTGOGuOht75kevzJXy/jix//lLdbTTQ/9rE6FhHtQMkAbyV2HnFJHt7fTTWvHz4Kz576PqhaTbCznrfBixApOyMlFOBuwPq67t6W6z/x+sM43bGvB2FIkQ1I0oiAkECKOAuhnzbTNqf84/6dzSDUPJkC6r3laaPBozu4vVz/+n/+9rYtcjqxWaLgnGdiB/LsAjmWSgsHP0MXko8H2h89ebI4OoRjKWUMcKfzbrvg3a3Uak1sMGtD27wpV7/frb/PtF8kXbFQDxBlwdQUKoCCHJBgsYnL0rdbvb22m8GN27zxZGZUw4waJvghT/LHf/gfP357gdXP6eBzcQ+pO+V+7rrI0bkUXVROVXrzykwUJcyWp2enq65HJfZpFsiRd13XvNMKW2/G88v99t1ufJ/tNnJZuDYbq09GjhAci4lobe2ngU4zUGfqa+N6eXd5qTd73ldMHqaANC2GvQiAlHeWN3vgCos7dJ8iPqP4AH5l3IEdOIfF6GMJ5GP0s6CnJ/bhcXh9jrRw7IlIG6x0bgrT68vr+9fT9L7k6+yHOKvzznUIiZlKRuOPRhrMoKZC5kAdeEba6diG97v397re86jcPExNLedmYG0TWMl7CGw3YT8i3CPcWXpB8SH5IwszctDNNFmZ0Bmpk3wzb+vb9vZy+erro/kxuAOCVeZ9b1dtf3k18G2KZRGoaxp2uSQrLnSkUDJIZRHH5gCIGYBIPPfU2fru/v32vLg2cS6WPZlBE+o8zJJg0Gltesl+E7sDrtlkp3qr7ULKI0tnwLHhwNU58syFI/K+lLYv9fs/lJtpeJfDZ1/PT545EIphOkgnnz9xdzINbhoHVXIhcgcrpZj2wcMUPDqU4DiASNQUIKLeI/HdeH9RLnnhq2tizSvE4EzmkpORuiAOxNQY9+QmYLS20frByjH0AfwDz097e1XKkYMR980gYrrL69e339mm+vCZ75YPoRG8CCefxEcFa8FbkXI/aRP2BDVWigbfxFsOkMjOE0gIDRCgozrTa72/1HteBIEFH5y9eIHxDsRGAi5gA5PBqbIYC0icUVDfK6fR9ArbC+ZgUg0juDiGY3YIrLFu2/Zig8ZHq5QSlOu8t8PIix6+a4I8ldwqRU2dhDTpstiR4LjRw9A9XqZFIMdEC1SeXu/P//u7//NdO7/iNc+DAzxQ4TKcwQIgJiZwgCOAyIGcsbpQQze5iFo0l/vpthgeUfc4+mcxPhM5qlPfNMC5MvlzDKHhxTez1QtvdaCg84d4wrQ6OLw71NvvirwTEu4RFrClcZLJG5OBGNQMe6Vj2vT5T+X8UreDtTpMAeJhBDOYwRSwjyIjIwIRADMVbWCNyTFzaZPKG+iltR/z/l3NF+yfkzwMOErxwFq3+ePtb++vxuHxV39zfPZ0turN91N3RCexe5jowrr7mv0VdRtKyslrgsQ4+ORdMoSqTXnejz5fD3e7uuOVa+OkEA/wxwMZav8KagAMBgEUxmZotaiKMUAlLABYFbW8k+la3Tnz8+SfJDyW0itZvqbX/+vO1W7+N/NnLxFsNmlprSxmYfEzPzlXf9D9t/s4sMvNuxoT+a4iVXOlOBOjd1fvt2UDb2AzB6nN4dkrbG8hDCMyIzP6+IcBAOBjUlV2PgQF6lhk0Fk3Xx4kSlPFBeQHy39q4/c5f9CyXvXzRTqe7sPmoq/3ceVw3NNh51FMpvtV0rO5O47ctzpXccPgpuEw8cPj1WwWip+GWX09fvj7f/hv/3L3ehfyvq6NG6z9PxGJxePIgRWrAAAAAElFTkSuQmCC',
     'pay_gold': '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',
+    'pop_x': 'iVBORw0KGgoAAAANSUhEUgAAAB0AAAAbCAAAAAClodvOAAAC5ElEQVR4XgXB22tcRRwA4JnfzJyZc86enmx20xXRJCytTdotKrbxAhVfRO2DGtrQUqz4IH0Q+uKf4JPvgohChYi1VVQw9EWrJeClGIItDWJDY3rLpt003du5zcyZmX4fPrNhK5nToImX6qoErAjTiFMd016Ndo0YPHQukoqZKKdYSeE071cCp5Cj8vHO4rBHAqOIXz0wkq1f75QBHdZFfaZRUN/bvDHxPu2KSrL+10i1d3PiaGQd7y6sjgfblCS06r82LQOiriab7TU8NwsFsMWfq4GqgSLTY8vnTWATODDX/uPWoVnvriXZxatjOzoKBGEzT3/5Q4KEgVeOdV48Se1jkf343NQeF+TUKl7fd//z8UM5R9XjpjWJJIcLfwe76YAjIKUKm/uvfbcRaon3vvem31fQnl+faBpJcxBESrTruYXvS21UuSc2Jtqev9KYworjDBw2RVbZr3/80+NAsNI73eL8yHSlh/GAQa4QwZ54+e6na4Rgi7j57WyvVUsyXgwjKAqLURm2apd/H+bGEUiXLk8+AQaXzivBGWtkt2HrfBUpq7DloRllOKBDEfepwcgJeJD+P/UR017uDDmysTBOAuFsjsH61Bqslhsf9oCUfspg5OTkJYFS4TAAEOtYub4698IoYhS4zSvTs4M1zTGRHhBVImhfeektYIqp28wWuT4xt7IZlsxS0Fa4B9fi03Wd+mzpk2USuG707u7rW0wHGqTnp6vpqRbD3HW/OfNFX5Ax9dQH6L9SxgUQknfuHJ7FDvHhxV/LSxcSj5Teq2/rNeQQBHZ7Kz/lhRmxg586B/Nv7+EskOidnStewmg/vH3jjXZfp6H+Zen5Z/A/nx1GwFBy8N+VlqOUeXe+nkeU6JIFzcqu+1+dpV7mCGw1AWjBn3z2IR+gyBZjzUY/nlnuhzrWKqzVCklRPvq6rUqJGFLS3xIToeQDHwqHPRdAjDMeFyKyORJC7mCpsxlLNMFCW/8RZex5Es6rB4sAAAAASUVORK5CYII=',
 }
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "AlexMacros"
@@ -2981,7 +3002,7 @@ class App(tk.Tk):
                         self.log(f"Roblox didn't open: {e}")
                         break
                     self.step("Opening Roblox", pic=False)
-                time.sleep(3)
+                time.sleep(2)
                 good = good + 1 if self.in_game(True) else 0
                 if not good and not shown and self.get_rect():
                     shown = time.time()
@@ -2989,7 +3010,7 @@ class App(tk.Tk):
                 elif not good and shown and time.time() - shown > 60:
                     shown = time.time()
                     self.step(f"Still loading, {int(time.time() - t0) // 60} min so far")
-                if good >= 2 and self.opening:  # twice in a row, so the loading screen is really gone
+                if good and self.opening:
                     self.log("In the game. Starting.")
                     self.step("You're in Anime Incursion. Starting the macro", loud=True)
                     self.opening = False
@@ -4354,8 +4375,9 @@ class App(tk.Tk):
         if not p:
             return False
         self.log(f"Closing the {p[0]} page")
+        self.step(f"Closing the {p[0]} page")
         self.click(*p[1])
-        self.pause(1.5)
+        self.pause(1.0)
         return True
 
     def rejoin(self, fr):
@@ -4496,7 +4518,7 @@ class App(tk.Tk):
                     if nav:
                         self.log("In the lobby, opening Play")
                 if getattr(fr, "_words", None) and self.close_popup(fr):
-                    last_nav, t0 = time.time() - 2.5, time.time()
+                    last_nav, t0 = time.time() - 3.6, time.time()
                     continue
                 if not nav and getattr(fr, "_words", None) and self.vis.place(fr) in ("Story", "Legend"):
                     ws = self.vis.words(fr)
