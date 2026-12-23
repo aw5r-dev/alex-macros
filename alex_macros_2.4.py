@@ -19,7 +19,9 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import subprocess
 import urllib.request
+from email.utils import parsedate_to_datetime
 import webbrowser
 import zipfile
 from collections import Counter, namedtuple
@@ -33,9 +35,16 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "1.9"
+VERSION = "2.4"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.4", ["End session button on your phone: it stops the macro, closes Roblox and the app, and removes your phone channel.",
+             "Or let it leave your account in the AFK Chamber, so it keeps earning while the app is closed."]),
+    ("2.3", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
+             "START opens Roblox by itself when it is closed.",
+             "It closes the pages that cover the lobby after joining: Welcome back, What's New, rewards, and any other with an X."]),
+    ("2.1", ["Start on your phone now opens Roblox for you. If the game is closed, it joins Anime Incursion by itself and then starts the macro."]),
+    ("2.0", ["Control it from your phone. Type /phone on our Discord, paste the link in Alerts, Phone, and get buttons to start, stop, switch the side farm and see your game."]),
     ("1.9", ["Side farm can find the best stage by itself. Choose Most gold or Most gems: it reads what every map pays and your best times, then farms the winner.",
              "Losing streaks: after 2 losses in a row it lowers the meter, then the difficulty, instead of losing all night. You can switch it off in Settings."]),
     ("1.8", ["New look: Rainy City. A realistic street at night with neon signs, falling rain and drops on the glass. Pick it in Settings, Looks."]),
@@ -76,6 +85,14 @@ SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what o
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.4": "New on your phone: **End session**. It stops the macro and asks what to do with your account: close Roblox, or **leave you in the AFK Chamber** to keep earning. "
+           "Then it closes the app and removes your phone channel. New here? Type **/phone** to link your phone.",
+    "2.3": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
+           "**START** also opens Roblox by itself when it's closed. New here? Type **/phone** to link your phone.",
+    "2.1": "**Start** on your phone now does everything: if Roblox is closed, it opens it, joins Anime Incursion and starts the macro. "
+           "Your PC has to be on and unlocked, with the app open. New here? Type **/phone** to link your phone.",
+    "2.0": "You can now **control the app from your phone**. Type **/phone** here to get your own private channel with buttons: start, stop, change the side farm, and see a picture of your game. "
+           "Link it in the app under **Alerts > Phone**.",
     "1.9": "The Side farm now **finds the best stage for you**. Choose **Most gold** or **Most gems** and it looks through every map and chapter, "
            "checks what they pay and how fast you beat them, and farms the best one. It also **goes easier by itself** when a stage keeps losing.",
     "1.8": "A brand new look: **Rainy City**. A realistic night street with glowing neon signs, rain splashing on the road and drops running down the glass. "
@@ -167,6 +184,54 @@ def game_click(x, y, move_time=0.2):
     _send_mouse(0x0004)  # left up
 
 
+KEYS = {"w": (0x11, 0), "e": (0x12, 0), "left": (0x4B, 1), "right": (0x4D, 1)}  # keyboard positions: games read these, not letters
+
+
+class _KEYIN(ctypes.Structure):
+    _fields_ = [("vk", ctypes.c_ushort), ("scan", ctypes.c_ushort), ("flags", ctypes.c_ulong), ("time", ctypes.c_ulong), ("extra", ctypes.c_size_t),
+                ("pad", ctypes.c_ulong * 2)]
+
+
+class _KEYINPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_ulong), ("u", type("_KU", (ctypes.Union,), {"_fields_": [("ki", _KEYIN), ("room", ctypes.c_size_t * 4)]}))]
+
+
+def game_key(name, seconds=.12):
+    """Hold a key down in the game."""
+    if not IS_WIN:
+        pyautogui.keyDown(name)
+        time.sleep(seconds)
+        pyautogui.keyUp(name)
+        return
+    scan, far = KEYS[name]
+
+    def send(up):
+        i = _KEYINPUT()
+        i.type, i.ki.scan, i.ki.flags = 1, scan, 8 | far | (2 if up else 0)
+        user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(i))
+
+    send(False)
+    try:
+        time.sleep(seconds)
+    finally:
+        send(True)
+
+
+def close_roblox():
+    """Close the game's window. Asking nicely only brings up a question, so end that one program."""
+    pids = set()
+    for c in window_candidates():
+        if c["cls"] == "WINDOWSCLIENT" and c["title"] == "Roblox":
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(wintypes.HWND(c["hwnd"]), ctypes.byref(pid))
+            if pid.value:
+                pids.add(pid.value)
+    for p in pids:
+        subprocess.run(["taskkill", "/PID", str(p), "/F"], creationflags=0x08000000, capture_output=True, timeout=15)
+    return bool(pids)
+
+
 def game_scroll(x, y, notches):
     """Mouse wheel over a spot in the game. Negative scrolls down."""
     x, y = int(x), int(y)
@@ -245,6 +310,24 @@ def window_candidates():
 def find_roblox_hwnd():
     c = [c for c in window_candidates() if c["usable"]]
     return c[0]["hwnd"] if c else None
+
+
+GAME_LINK = "roblox://experiences/start?placeId=98761131900777"  # Anime Incursions, by its own Roblox page
+
+
+def pc_locked():
+    """On the Windows lock screen nothing can be clicked."""
+    if not IS_WIN:
+        return False
+    try:
+        user32.OpenInputDesktop.restype = wintypes.HANDLE
+        user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+        h = user32.OpenInputDesktop(0, False, 0x0100)
+        if h:
+            user32.CloseDesktop(h)
+        return not h
+    except Exception:
+        return False
 
 
 def desktop_rect():
@@ -573,12 +656,47 @@ class Vision:
     def near_word(t, want, cut=.78):
         return t == want or (abs(len(t) - len(want)) <= 3 and difflib.SequenceMatcher(None, t, want).ratio() >= cut)
 
+    def find_x(self, fr):
+        """The game's own close button: a white X with a dark edge, at the top right of its pages."""
+        if "pop_x" not in self._pay:
+            self._pay["pop_x"] = np.array(Image.open(io.BytesIO(base64.b64decode(ASSETS["pop_x"]))).convert("L"))
+        k = min(1.0, 819 / fr.h)
+        x0 = int(.45 * fr.w)
+        g = fr.rgb[:int(.5 * fr.h), x0:].min(axis=2)
+        if k < 1:
+            g = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        best = (0.0, 0, 0)
+        for size in np.arange(.80, 1.13, .04):
+            z = size * fr.h * k / 819
+            t = cv2.resize(self._pay["pop_x"], None, fx=z, fy=z, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_CUBIC)
+            v, at = self._like(g, t)
+            if v > best[0]:
+                best = (v, at[0] + t.shape[1] / 2, at[1] + t.shape[0] / 2)
+        return (fr.ox + x0 + best[1] / k, fr.oy + best[2] / k) if best[0] > .87 else None
+
+    def popup(self, fr):
+        """What the game shows over the lobby after joining: (name, where to click) or None."""
+        ws = self.words(fr)
+        for t, x, y in ws:
+            if self.near_word(t, "stayinlobby", .85):  # "Welcome back! You left ... Go back to it?"
+                return "Welcome back", (x, y)
+        if any(self.near_word(t, k, .85) for t, _, _ in ws for k in ("chapters", "leaveparty", "tournament", "ultimate", "choosestage", "returntolobby")):
+            return None  # a normal screen of the game
+        x = self.find_x(fr)
+        if x and not self.read_button(fr, "play"):  # What's New, rewards and whatever else they add: all have the same X
+            return ("What's New" if any(self.near_word(t, "showonlogin", .85) for t, _, _ in ws) else "Rewards" if any("rewards" in t for t, _, _ in ws) else "pop-up"), x
+        return None
+
     def place(self, fr):
         """Which screen is this? challenge / Story / Legend / modes / party / end / panel / match / lobby / None"""
         if self.challenge(fr):
             return "challenge"
         ws = [w for w, _, _ in self.words(fr)]
         has = lambda *q: all(any(self.near_word(w, k) for w in ws) for k in q)  # noqa: E731
+        if has("obtainedrewards", "returntolobby") or (has("afkchamber", "returntolobby") and not has("choosestage")):
+            return "afk"
+        if self.popup(fr):
+            return "popup"
         if has("chapters") and (has("createroom") or has("difficultymeter")):
             if has("storystages"):
                 return "Story"
@@ -1413,6 +1531,7 @@ ASSETS = {
     'rain/lights': {'bulbs': [], 'garland': [], 'lanterns': [], 'star': [0, 0], 'hooks': [[70, 382.0], [140, 390.1], [210, 393.0], [280, 390.1], [350, 382.0]]},
     'pay_gem': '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',
     'pay_gold': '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',
+    'pop_x': 'iVBORw0KGgoAAAANSUhEUgAAAB0AAAAbCAAAAAClodvOAAAC5ElEQVR4XgXB22tcRRwA4JnfzJyZc86enmx20xXRJCytTdotKrbxAhVfRO2DGtrQUqz4IH0Q+uKf4JPvgohChYi1VVQw9EWrJeClGIItDWJDY3rLpt003du5zcyZmX4fPrNhK5nToImX6qoErAjTiFMd016Ndo0YPHQukoqZKKdYSeE071cCp5Cj8vHO4rBHAqOIXz0wkq1f75QBHdZFfaZRUN/bvDHxPu2KSrL+10i1d3PiaGQd7y6sjgfblCS06r82LQOiriab7TU8NwsFsMWfq4GqgSLTY8vnTWATODDX/uPWoVnvriXZxatjOzoKBGEzT3/5Q4KEgVeOdV48Se1jkf343NQeF+TUKl7fd//z8UM5R9XjpjWJJIcLfwe76YAjIKUKm/uvfbcRaon3vvem31fQnl+faBpJcxBESrTruYXvS21UuSc2Jtqev9KYworjDBw2RVbZr3/80+NAsNI73eL8yHSlh/GAQa4QwZ54+e6na4Rgi7j57WyvVUsyXgwjKAqLURm2apd/H+bGEUiXLk8+AQaXzivBGWtkt2HrfBUpq7DloRllOKBDEfepwcgJeJD+P/UR017uDDmysTBOAuFsjsH61Bqslhsf9oCUfspg5OTkJYFS4TAAEOtYub4698IoYhS4zSvTs4M1zTGRHhBVImhfeektYIqp28wWuT4xt7IZlsxS0Fa4B9fi03Wd+mzpk2USuG707u7rW0wHGqTnp6vpqRbD3HW/OfNFX5Ax9dQH6L9SxgUQknfuHJ7FDvHhxV/LSxcSj5Teq2/rNeQQBHZ7Kz/lhRmxg586B/Nv7+EskOidnStewmg/vH3jjXZfp6H+Zen5Z/A/nx1GwFBy8N+VlqOUeXe+nkeU6JIFzcqu+1+dpV7mCGw1AWjBn3z2IR+gyBZjzUY/nlnuhzrWKqzVCklRPvq6rUqJGFLS3xIToeQDHwqHPRdAjDMeFyKyORJC7mCpsxlLNMFCW/8RZex5Es6rB4sAAAAASUVORK5CYII=',
 }
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "AlexMacros"
@@ -1577,6 +1696,247 @@ class Discord:
                 why = "no internet connection."
             time.sleep(2 * (n + 1))
         return False, why
+
+
+class Phone:
+    """Buttons on the player's phone. The Discord bot writes what was pressed into one message in a private channel;
+    this reads that message every few seconds, does it, and writes back how things are going."""
+    URL = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,22}/[\w-]{30,120}/messages/\d{15,22}$")
+    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|off)|end-(?:close|afk)):([0-9a-f]{8})`")
+
+    def __init__(self, app):
+        self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
+        self.notes, self.steps, self.pic, self.last = queue.Queue(40), [], False, None
+        self.wake = threading.Event()
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def link(self):
+        return self.app.set.get("phone") or ""
+
+    BUTTONS = [{"type": 1, "components": [{"type": 2, "style": 3, "label": "Start", "emoji": {"name": "\u25b6\ufe0f"}, "custom_id": "phone:start"},
+                                          {"type": 2, "style": 4, "label": "Stop", "emoji": {"name": "\u23f9\ufe0f"}, "custom_id": "phone:stop"},
+                                          {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"},
+                                          {"type": 2, "style": 2, "label": "End session", "emoji": {"name": "\U0001f3c1"}, "custom_id": "phone:end"}]},
+               {"type": 1, "components": [{"type": 3, "custom_id": "phone:farm", "placeholder": "Side farm", "options": [
+                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("off", "Off"))]}]}]
+
+    def note(self, text, loud=False, picture=None):
+        try:
+            self.notes.put_nowait((text, loud, picture, datetime.datetime.now().strftime("%H:%M")))
+        except queue.Full:
+            pass
+        self.wake.set()
+
+    def post(self, text, loud, picture, at):
+        """A step becomes a new message at the bottom of the channel, and the buttons move there with it."""
+        a, old = self.app, self.link()
+        base, mid = old.split("/messages/")
+        self.steps = (self.steps + [f"`{at}` {text}"])[-10:]
+        self.pic = bool(picture)
+        uid = a.set.get("phone_uid") if loud else ""
+        body = {"content": f"<@{uid}> {text}" if uid else "", "embeds": [self.card()], "components": self.BUTTONS,
+                "allowed_mentions": {"users": [uid]} if uid else {"parse": []}, "flags": 0 if uid else 4096}
+        if picture:
+            body["attachments"] = [{"id": 0, "filename": "game.jpg"}]
+        new = self.call("POST", body, picture, url=base + "?wait=true&with_components=true", whole=True)["id"]
+        a.set["phone"], before, self.last = f"{base}/messages/{new}", self.last, (text, at, self.pic)
+        self.told, self.at = self.sign(), time.time()
+        try:  # was a button pressed on the old message in the meantime?
+            said, age = self.call("GET", url=old)
+            m = self.WISH.search(said)
+            if m and m[2] != self.seen and age <= 25:
+                self.answer(m, said, old)
+            keep = a.set.setdefault("phone_old", [])
+            if before:  # stays as a line in the history, without buttons
+                e = {"description": f"`{before[1]}` {before[0]}", "color": Discord.GOLD}
+                if before[2]:
+                    e["image"] = {"url": "attachment://game.jpg"}
+                self.call("PATCH", {"embeds": [e], "components": [], **({"content": ""} if said and not m else {})}, url=old + "?with_components=true")
+                keep.append(mid)
+            else:
+                self.call("DELETE", url=old)
+            while len(keep) > 10:
+                self.call("DELETE", url=f"{base}/messages/{keep.pop(0)}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+        finally:
+            a.ui(a.save_settings)
+
+    def call(self, method, body=None, picture=None, timeout=12, url=None, whole=False):
+        """One request about our message. Returns (its content, how many seconds ago the message was changed)."""
+        data, head = None, {"User-Agent": f"AlexMacros/{VERSION}"}
+        if body is not None:
+            data, head["Content-Type"] = json.dumps(body).encode(), "application/json"
+            if picture:
+                cut = "alexmacros" + os.urandom(12).hex()
+                data = (f'--{cut}\r\nContent-Disposition: form-data; name="payload_json"\r\nContent-Type: application/json\r\n\r\n'.encode() + data
+                        + f'\r\n--{cut}\r\nContent-Disposition: form-data; name="files[0]"; filename="game.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
+                        + picture + f"\r\n--{cut}--\r\n".encode())
+                head["Content-Type"] = f"multipart/form-data; boundary={cut}"
+        with urllib.request.urlopen(urllib.request.Request(url or self.link(), data, head, method=method), timeout=timeout) as r:
+            d, now = json.loads(r.read() or b"{}"), r.headers.get("Date")
+        if whole:
+            return d
+        try:  # both times come from Discord, so a wrong clock on this PC doesn't matter
+            old = parsedate_to_datetime(now).timestamp() - datetime.datetime.fromisoformat(d["edited_timestamp"]).timestamp()
+        except Exception:
+            old = 0.0
+        return d.get("content") or "", old
+
+    def card(self, closed=False):
+        a = self.app
+        busy = a.running() and not closed
+        head, sub = a.headline()
+        day = {}
+        won = 0
+        for r in a.history.total(1).values():
+            won += r["won"]
+            for k, v in r["items"].items():
+                day[k] = day.get(k, 0) + v
+        q = a.set
+        farm = "Off" if not q["farm_on"] else {"gold": "Most gold", "gems": "Most gems"}.get(q["farm_aim"]) or a.farm_name()
+        if busy and a.aim != "mine" and a._auto:
+            farm += f"\n{a.farm_name(q=a._auto)}"
+        return {"title": "\u26ab The app is closed" if closed else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
+                "description": ("Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}") + ("\n\n" + "\n".join(self.steps) if self.steps else ""),
+                **({"image": {"url": "attachment://game.jpg"}} if self.pic else {}),
+                "color": Discord.GREEN if busy else Discord.GOLD,
+                "fields": [{"name": "Today", "value": f"{won} won\n{day.get('Gold', 0):,} gold\n{day.get('Gems', 0):,} gems", "inline": True},
+                           {"name": "Side farm", "value": farm, "inline": True}],
+                "footer": {"text": f"Alex Macros {VERSION}"}, "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+
+    def do(self, what):
+        """Returns (answer for the phone, picture or None)."""
+        a = self.app
+        if what == "pic":
+            if IS_WIN and not a.get_rect():
+                return "Roblox isn't open, or it is minimized. Press Start to open it.", None
+            pic = a.game_photo()
+            return ("Here is your game." if pic else "Couldn't take a picture right now."), pic
+        if a.ending:
+            return "It is ending your session. That can take a minute or two.", None
+        if what.startswith("end-"):
+            if what == "end-afk" and pc_locked():
+                return "Your PC is on the lock screen, so it can't walk to the AFK Chamber. Nothing was closed.", None
+            a.ending = True
+            a.log("Ending the session from your phone")
+            threading.Thread(target=a.end_session, args=(what == "end-afk",), daemon=True).start()
+            return "Ending your session. The last steps show up here.", None
+        if what in ("start", "stop"):
+            if what == "stop" and a.opening:
+                a.opening = False
+                return "Stopped opening the game.", None
+            if what == "start" and a.opening:
+                return "It is already opening the game.", None
+            if what == "start" and pc_locked():
+                return "Your PC is on the lock screen. Unlock it first, then press Start again.", None
+            if what == "start" and not a.running() and not a.in_game(True) and not a.in_game(True):
+                a.opening = True
+                threading.Thread(target=a.open_game, daemon=True).start()
+                a.log("Opening Roblox from your phone")
+                return "Opening the game. Every step shows up here.", None
+            if a.running() == (what == "start"):
+                return f"It is already {'running' if what == 'start' else 'stopped'}.", None
+            a.ui(a.toggle)
+            for _ in range(60):  # it finishes what it is doing first
+                time.sleep(.1)
+                if a.running() == (what == "start"):
+                    break
+            a.log(f"{'Started' if what == 'start' else 'Stopped'} from your phone")
+            return ("Started." if what == "start" else "Stopped.") if a.running() == (what == "start") else "It is stopping.", None
+        aim = what[5:]
+        a.set["farm_on"] = aim != "off"
+        if aim != "off":
+            a.set["farm_aim"] = aim
+        a.ui(a.save_settings)
+        a.log("Side farm changed from your phone")
+        t = "Side farm is off." if aim == "off" else f"Side farm: {dict(mine='My pick', gold='Most gold', gems='Most gems')[aim]}."
+        return t + (" Press Stop and Start to use it now." if a.running() else ""), None
+
+    def _work(self):
+        slow = 0.0
+        while True:
+            self.wake.wait(3.0 + slow)
+            self.wake.clear()
+            if not self.link():
+                self.ok, self.told = None, None
+                continue
+            try:
+                self.step()
+                self.ok, slow = True, 0.0
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403, 404):
+                    self.ok, slow = False, 60.0
+                elif e.code == 429:
+                    slow = 8.0
+                else:
+                    slow = min(60.0, slow + 5)
+            except Exception:  # no internet for a moment
+                slow = min(60.0, slow + 5)
+
+    def step(self):
+        said, old = self.call("GET")
+        m = self.WISH.search(said)
+        if m and m[2] != self.seen:
+            self.seen = m[2]
+            if old > 25:  # pressed while the app was closed
+                self.call("PATCH", {"content": "", "embeds": [self.card()]})
+                return
+            return self.answer(m, said, self.link())
+        while not self.notes.empty():
+            self.post(*self.notes.get_nowait())
+            return self.wake.set()
+        now = self.sign()
+        if time.time() - self.at > 300 or (now != self.told and time.time() - self.at > 12):
+            self.call("PATCH", {"embeds": [self.card()]})
+            self.told, self.at = now, time.time()
+
+    def answer(self, m, said, where):
+        """Do what was pressed and write the answer into the message with that button."""
+        self.seen = m[2]
+        who = re.search(r"<@(\d{17,20})>", said)
+        if who and self.app.set.get("phone_uid") != who[1]:
+            self.app.set["phone_uid"] = who[1]
+            self.app.ui(self.app.save_settings)
+        try:
+            text, pic = self.do(m[1])
+        except Exception as e:  # noqa: BLE001
+            text, pic = f"That didn't work: {e}", None
+        if pic:
+            self.pic = True
+        card = self.card()
+        body = {"content": text, "embeds": [card]}
+        if pic:
+            body["attachments"] = [{"id": 0, "filename": "game.jpg"}]
+        self.call("PATCH", body, pic, url=where)
+        self.told, self.at = self.sign(), time.time()
+
+    def sign(self):
+        """What has to change before the message is written again: not every second of a countdown."""
+        c = self.card()
+        return re.sub(r"\d+:\d\d", "", c["title"] + c["description"]) + str(c["fields"])
+
+    def finish(self):
+        """Everything is done: send what is left, ask the bot to remove the channel, and forget the link."""
+        t0 = time.time()
+        while not self.notes.empty() and time.time() - t0 < 25:
+            self.wake.set()
+            time.sleep(.3)
+        time.sleep(2.0)
+        link, self.app.set["phone"], self.app.set["phone_old"] = self.link(), "", []
+        try:
+            self.call("POST", {"content": "`phone:done`", "allowed_mentions": {"parse": []}, "flags": 4096}, url=link.split("/messages/")[0] + "?wait=true")
+        except Exception:
+            pass
+        self.app.save_settings()
+
+    def bye(self):
+        if self.link() and self.ok:
+            try:
+                self.call("PATCH", {"embeds": [self.card(True)]}, timeout=2.5)
+            except Exception:
+                pass
 
 
 class Tally:
@@ -2312,9 +2672,9 @@ class App(tk.Tk):
         self.game_timer = None  # (seconds_left, read_at)
         self.set = {"timeout": 6, "buffer": 5, "speed": "Auto", "webhook": "", "user_id": "", "seen": "",
                     "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100,
-                    "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "rejoin": True, "play": [True] * NUM_STAGES,
+                    "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "phone": "", "phone_uid": "", "phone_old": [], "rejoin": True, "play": [True] * NUM_STAGES,
                     "look": "auto", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {}}
-        self.small, self.small_key, self.tab, self.thumbs, self.look = None, None, 0, {}, {}
+        self.small, self.small_key, self.tab, self.btab, self.thumbs, self.look = None, None, 0, 0, {}, {}
         self.resp, self.pics, self._moved_at, self._ours = None, [], 0.0, 0.0
         self.history, self.period, self.slots, self.farm_i, self.farm_used = History(APP_DIR / "history.json"), 0, [], 0, 0.0
         self.stages, self.aim, self._auto, self._best, self._blocked = Stages(APP_DIR / "stages.json"), "mine", None, None, set()
@@ -2323,6 +2683,8 @@ class App(tk.Tk):
         self.apply_look()
 
         self.discord = Discord(self.set, self.log)
+        self.opening = self.ending = False
+        self.phone = Phone(self)
 
         # what the window shows
         self.lines = []
@@ -2491,8 +2853,8 @@ class App(tk.Tk):
             folder = APP_DIR / "reports"
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"AlexMacros_report_{datetime.datetime.now():%Y-%m-%d_%H-%M-%S}.zip"
-            safe = {k: v for k, v in self.set.items() if k not in ("webhook", "user_id")}
-            safe |= {"alerts_connected": bool(self.set["webhook"]), "version": VERSION, "screen": list(pyautogui.size())}
+            safe = {k: v for k, v in self.set.items() if k not in ("webhook", "user_id", "phone", "phone_uid", "phone_old")}
+            safe |= {"alerts_connected": bool(self.set["webhook"]), "phone_linked": bool(self.set["phone"]), "version": VERSION, "screen": list(pyautogui.size())}
             hide = re.compile(r"^\S+\s+(Open windows|Window): ")
             with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
                 z.writestr("activity.txt", "\n".join(ln for ln in self.lines if not hide.match(ln)))
@@ -2574,7 +2936,7 @@ class App(tk.Tk):
         self.make_hud()
         if self.page:
             self.make_sheet()
-        running = self.running()
+        running = self.running() or self.opening
         orn = ["on" if i == self.current else "done" if self.done[i] else "idle" for i in range(NUM_STAGES)]
         buf = self.scene.paint(dt, orn, running, self.hot, self.press, self.hud,
                                self.sheet if self.page else None, self.page_y)
@@ -2670,6 +3032,76 @@ class App(tk.Tk):
                  Image.fromarray((a * op).astype(np.uint8)))
 
     # ------------------------------------------------------------- main controls
+    def game_photo(self):
+        """The game as it looks now, as a small JPEG."""
+        try:
+            rect = self.get_rect()
+            x, y, w, h = rect[1:] if rect else desktop_rect()
+            im = grab_screen(x, y, w, h)
+            im.thumbnail((1120, 1120))
+            b = io.BytesIO()
+            im.save(b, "JPEG", quality=78)
+            return b.getvalue()
+        except Exception:
+            return None
+
+    def step(self, text, loud=False, pic=True):
+        """Tell the phone what just happened, with a picture. loud: also make the phone buzz."""
+        if self.phone.link():
+            self.phone.note(text, loud, self.game_photo() if pic else None)
+
+    def in_game(self, front=False):
+        """Is Anime Incursion on the screen, in a state the macro can work with?"""
+        try:
+            hwnd = find_roblox_hwnd() if front else None
+            if hwnd:  # it may be minimized, or behind another window
+                user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+                focus_window(hwnd)
+                time.sleep(1.2)
+            rect = self.get_rect()
+            if not rect:
+                return False
+            _, x, y, w, h = rect
+            fr = self.shot(x, y, w, h)
+            return bool(self.vis.challenge(fr)) or self.vis.place(fr) is not None
+        except Exception:
+            return False
+
+    def open_game(self, limit=420, again=200):
+        """Open Roblox straight into the game, wait until it has loaded, then start the macro."""
+        self.opening, t0, tries, good, shown = True, time.time(), 0, 0, 0
+        self.set_state("open")
+        try:
+            while self.opening and time.time() - t0 < limit:
+                if tries == 0 or (tries < 2 and time.time() - t0 > again and not window_candidates()):  # nothing at all came up
+                    tries += 1
+                    try:
+                        os.startfile(GAME_LINK)
+                    except Exception as e:  # noqa: BLE001
+                        self.log(f"Roblox didn't open: {e}")
+                        break
+                    self.step("Opening Roblox", pic=False)
+                time.sleep(2)
+                good = good + 1 if self.in_game(True) else 0
+                if not good and not shown and self.get_rect():
+                    shown = time.time()
+                    self.step("Roblox is open. Joining Anime Incursion", loud=True)
+                elif not good and shown and time.time() - shown > 60:
+                    shown = time.time()
+                    self.step(f"Still loading, {int(time.time() - t0) // 60} min so far")
+                if good and self.opening:
+                    self.log("In the game. Starting.")
+                    self.step("You're in Anime Incursion. Starting the macro", loud=True)
+                    self.opening = False
+                    self.ui(lambda: self.running() or self.toggle())
+                    return
+            if self.opening:
+                self.trouble("Couldn't get into the game", "Press Show the game on your phone to see where it is stuck. Roblox may need an update or a sign-in on your PC.")
+        finally:
+            self.opening = False
+            if not self.running():
+                self.ui(lambda: self.running() or setattr(self, "mode", "idle") if self.mode == "open" else None)
+
     def headline(self):
         left = self.timer_left()
         clock = None if left is None else f"{int(left) // 60}:{int(left) % 60:02d}"
@@ -2681,6 +3113,10 @@ class App(tk.Tk):
             return clock or "All done", "until new challenges" if clock else "waiting for new challenges"
         if self.mode == "search":
             return "Looking", "Open the Challenge screen in the game"
+        if self.mode == "afk":
+            return "Ending", "Going to the AFK Chamber"
+        if self.mode == "open":
+            return "Opening Roblox", "Joining Anime Incursion"
         if self.mode == "start":
             return "Starting", "Hands off the mouse"
         if self.found is None:
@@ -2693,7 +3129,7 @@ class App(tk.Tk):
 
     def make_hud(self):
         head, sub = self.headline()
-        key = (head, sub, self.hot, self.running(), self.page_open, self.new_version, self.set["farm_on"])
+        key = (head, sub, self.hot, self.running() or self.opening, self.page_open, self.new_version, self.set["farm_on"])
         if key == self.hud_key:
             return
         self.hud_key = key
@@ -2706,7 +3142,7 @@ class App(tk.Tk):
             d.rounded_rectangle([84 * S, 585 * S, 336 * S, 606 * S], radius=10 * S, fill=(*ACC, 255 if self.hot == "update" else 215))
             self.text(d, UW / 2, 595, f"Update {self.new_version} is ready. Press to restart", 12.5, CREAM, shadow=False)
         else:
-            self.text(d, UW / 2, 594, "F8 stops it anytime" if self.running() else "Keep Roblox open and uncovered", 12.5, SOFT)
+            self.text(d, UW / 2, 594, "F8 stops it anytime" if self.running() else "Press STOP to cancel" if self.opening else "Keep Roblox open and uncovered", 12.5, SOFT)
         self.hits = {"update": (84, 584, 336, 607)} if self.new_version else {}
         self.hits |= {"go": (54, 513, 366, 583), "close": (380, 8, 412, 40), "min": (346, 8, 378, 40)}
         for n, x in (("close", 396), ("min", 362)):
@@ -2740,7 +3176,7 @@ class App(tk.Tk):
 
     def make_sheet(self):
         S, hot = self.S, self.hot
-        key = (self.page, hot, json.dumps(self.set), self.period, self.tab, self.scene.theme, str(self.look), self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
+        key = (self.page, hot, json.dumps(self.set), self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -2798,30 +3234,12 @@ class App(tk.Tk):
         elif self.page == "farm":
             self.farm_page(d, H, button)
         elif self.page == "bell":
-            hook, uid = self.set["webhook"], self.set["user_id"]
-            on = self.set["pics"]
-            self.text(d, 326, 59, "Win pictures", 13, CREAM if on else SOFT, anchor="rm", shadow=False)
-            d.rounded_rectangle([336 * S, 45 * S, 392 * S, 73 * S], radius=14 * S, fill=(*ACC, 255) if on else (*OFF, 255))
-            x = 378 if on else 350
-            d.ellipse([(x - 11) * S, 48 * S, (x + 11) * S, 70 * S], fill=CREAM + (255,))
-            H["pics"] = (246, 40, 396, 78)
-            self.text(d, 28, 108, "1. Webhook link", 17, CREAM, anchor="lm", shadow=False)
-            for i, ln in enumerate(("In Discord: channel settings, Integrations,", "Webhooks, New Webhook, Copy Webhook URL.")):
-                self.text(d, 28, 130 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
-            button("hook", 28, 162, 206, 198, "Replace link" if hook else "Paste link", not hook)
-            if hook:
-                button("unhook", 214, 162, 392, 198, "Remove")
-            self.text(d, 28, 228, "2. Your user ID, for pings", 17, CREAM, anchor="lm", shadow=False)
-            for i, ln in enumerate(("Discord Settings, Advanced, turn on Developer Mode.", "Then right-click your name and Copy User ID.")):
-                self.text(d, 28, 250 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
-            button("uid", 28, 282, 206, 318, "Replace ID" if uid else "Paste ID", bool(hook and not uid))
-            if uid:
-                button("unuid", 214, 282, 392, 318, "Remove")
-            self.text(d, 28, 348, "3. Try it", 17, CREAM, anchor="lm", shadow=False)
-            button("dtest", 28, 366, 206, 402, "Send a test")
-            state = self.note or ("Not connected yet" if not hook else "Connected, with pings" if uid else "Connected, without pings")
-            for i, ln in enumerate(self.wrap(state, 13.5, 364)[:2]):
-                self.text(d, 28, 426 + i * 17, ln, 13.5, GOLD, anchor="lm", shadow=False)
+            for i, lab in enumerate(("Messages", "Phone")):
+                button(f"btab{i}", 206 + i * 95, 43, 206 + i * 95 + 91, 73, lab, self.btab == i)
+            if self.btab:
+                self.phone_page(d, button)
+            else:
+                self.alerts_page(d, H, button)
         elif self.page == "news":
             rows = []
             for k, (v, pts_) in enumerate(CHANGES):
@@ -2937,6 +3355,55 @@ class App(tk.Tk):
                 self.text(d, 28, 246 + i * 18, ln, 13, GOLD if self.note else SOFT, anchor="lm", shadow=False)
             label(322, "Test versions", "Get updates first and tell us what breaks")
             switch("tester", 331, q["tester"])
+
+    def alerts_page(self, d, H, button):
+        S, hook, uid, on = self.S, self.set["webhook"], self.set["user_id"], self.set["pics"]
+        self.text(d, 28, 102, "1. Webhook link", 17, CREAM, anchor="lm", shadow=False)
+        for i, ln in enumerate(("In Discord: channel settings, Integrations,", "Webhooks, New Webhook, Copy Webhook URL.")):
+            self.text(d, 28, 124 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
+        button("hook", 28, 154, 206, 188, "Replace link" if hook else "Paste link", not hook)
+        if hook:
+            button("unhook", 214, 154, 392, 188, "Remove")
+        self.text(d, 28, 214, "2. Your user ID, for pings", 17, CREAM, anchor="lm", shadow=False)
+        for i, ln in enumerate(("Discord Settings, Advanced, turn on Developer Mode.", "Then right-click your name and Copy User ID.")):
+            self.text(d, 28, 236 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
+        button("uid", 28, 266, 206, 300, "Replace ID" if uid else "Paste ID", bool(hook and not uid))
+        if uid:
+            button("unuid", 214, 266, 392, 300, "Remove")
+        self.text(d, 28, 326, "3. Try it", 17, CREAM, anchor="lm", shadow=False)
+        button("dtest", 214, 309, 392, 343, "Send a test")
+        state = self.note or ("Not connected yet" if not hook else "Connected, with pings" if uid else "Connected, without pings")
+        for i, ln in enumerate(self.wrap(state, 13.5, 364)[:2]):
+            self.text(d, 28, 364 + i * 17, ln, 13.5, GOLD, anchor="lm", shadow=False)
+        self.text(d, 28, 414, "Win pictures", 16, CREAM, anchor="lm", shadow=False)
+        self.text(d, 28, 432, "A picture of your rewards after every set", 12, SOFT, anchor="lm", shadow=False)
+        d.rounded_rectangle([336 * S, 409 * S, 392 * S, 437 * S], radius=14 * S, fill=(*ACC, 255) if on else (*OFF, 255))
+        x = 378 if on else 350
+        d.ellipse([(x - 11) * S, 412 * S, (x + 11) * S, 434 * S], fill=CREAM + (255,))
+        H["pics"] = (300, 405, 396, 441)
+
+    def phone_page(self, d, button):
+        S, link = self.S, self.set["phone"]
+        for i, ln in enumerate(self.wrap("Start, stop, switch the side farm and see your game from your phone, through our Discord.", 13.5, 364)[:2]):
+            self.text(d, 28, 98 + i * 18, ln, 13.5, SOFT, anchor="lm", shadow=False)
+        steps = (("1. Get your link", "On our Discord, type /phone in bot-commands.", "server", "Open Discord"),
+                 ("2. Paste it here", "Copy the link the bot shows only to you.", "phone", "Replace link" if link else "Paste link"))
+        for i, (t, sub, name, lab) in enumerate(steps):
+            y = 146 + i * 90
+            self.text(d, 28, y, t, 17, CREAM, anchor="lm", shadow=False)
+            self.text(d, 28, y + 20, sub, 12.5, SOFT, anchor="lm", shadow=False)
+            button(name, 28, y + 34, 206, y + 68, lab, name == "phone" and not link)
+        if link:
+            button("unphone", 214, 270, 392, 304, "Unlink")
+        d.rounded_rectangle([28 * S, 326 * S, 392 * S, 452 * S], radius=14 * S, fill=(*BOX, 255))
+        ok = self.phone.ok
+        head = "Not linked yet" if not link else "Linked and working" if ok else "This link no longer works" if ok is False else "Linking"
+        self.text(d, 44, 346, self.note or head, 14, GOLD, anchor="lm", shadow=False)
+        tip = ("Your buttons are waiting in your private channel on Discord. They work while this app is open and your PC is on." if link and ok else
+               "Type /phone again on our Discord and paste the new link." if link and ok is False else
+               "Keep the link to yourself. Only you can press the buttons, and nobody else sees your channel except server admins.")
+        for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:4]):
+            self.text(d, 44, 370 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
 
     def setup_page(self, d, button):
         S, k = self.S, self.look
@@ -3297,7 +3764,16 @@ class App(tk.Tk):
                 self.drop = None
             return
         if n == "go":
-            self.toggle()
+            if self.ending:
+                self.stop_evt.set()
+            elif self.opening:
+                self.opening = False
+            elif IS_WIN and not self.running() and not window_candidates():  # Roblox is closed: open it first
+                self.log("Roblox is closed. Opening it")
+                self.opening = True
+                threading.Thread(target=self.open_game, daemon=True).start()
+            else:
+                self.toggle()
         elif n == "big":
             self.grow()
         elif n == "close":
@@ -3351,8 +3827,13 @@ class App(tk.Tk):
             self.open_page(n)
         elif self.page == "farm" and self.page_open and n.startswith(("farm_", "pick")):
             self.farm_click(n)
-        elif n in ("hook", "uid"):
+        elif n.startswith("btab"):
+            self.btab, self.note = int(n[4:]), ""
+        elif n in ("hook", "uid", "phone"):
             self.paste_discord(n)
+        elif n == "unphone":
+            self.set["phone"], self.phone.ok, self.note = "", None, ""
+            self.save_settings()
         elif n in ("unhook", "unuid"):
             self.set["webhook" if n == "unhook" else "user_id"] = ""
             self.note = "Removed"
@@ -3398,6 +3879,14 @@ class App(tk.Tk):
                 self.set["webhook"], self.note = t, "Webhook saved. Press Send a test."
             else:
                 self.note = "That isn't a webhook link. Press Copy Webhook URL in Discord, then try again."
+        elif what == "phone":
+            t = t.strip("`<> \n")
+            if Phone.URL.match(t):
+                self.set["phone"], self.phone.ok, self.phone.told, self.phone.at, self.note = t, None, None, 0.0, ""
+                self.set["phone_old"], self.phone.steps, self.phone.last, self.phone.pic = [], [], None, False
+                self.phone.wake.set()
+            else:
+                self.note = "That isn't a phone link. Type /phone first."
         else:
             t = t.strip("<@!>")
             if Discord.USER.match(t):
@@ -3494,6 +3983,11 @@ class App(tk.Tk):
             hook = unlock_text(str(d.get("webhook", "")))
             if Discord.URL.match(hook):
                 self.set["webhook"] = hook
+            link = unlock_text(str(d.get("phone", "")))
+            if Phone.URL.match(link):
+                self.set["phone"] = link
+                self.set["phone_uid"] = str(d.get("phone_uid", "")) if Discord.USER.match(str(d.get("phone_uid", ""))) else ""
+                self.set["phone_old"] = [str(v) for v in d.get("phone_old") or [] if str(v).isdigit()][-12:]
             if Discord.USER.match(str(d.get("user_id", ""))):
                 self.set["user_id"] = d["user_id"]
         except Exception:
@@ -3548,7 +4042,8 @@ class App(tk.Tk):
         q = self.set
         q["farm_slots"] = [{k: q[k] for k in SLOT} if i == q["farm_slot"] else v for i, v in enumerate(q["farm_slots"])]
         try:
-            SETTINGS_FILE.write_text(json.dumps({**self.set, "webhook": lock_text(self.set["webhook"]) if self.set["webhook"] else ""}))
+            SETTINGS_FILE.write_text(json.dumps({**self.set, "webhook": lock_text(self.set["webhook"]) if self.set["webhook"] else "",
+                                                 "phone": lock_text(self.set["phone"]) if self.set["phone"] else ""}))
         except Exception:
             pass
 
@@ -3556,11 +4051,13 @@ class App(tk.Tk):
         self.stop_evt.set()
         if WORKS:
             WORKS()
+        self.withdraw()
+        self.phone.bye()
         self.destroy()
         os._exit(0)
 
     def on_key(self, key):
-        if key == keyboard.Key.f8 and self.running():
+        if key == keyboard.Key.f8 and (self.running() or self.ending):
             self.stop_evt.set()
             self.log("F8 pressed, stopping")
 
@@ -3934,6 +4431,7 @@ class App(tk.Tk):
         self.log(title + ". " + fix)
         if getattr(self, "_trouble", None) != title:
             self._trouble = title
+            self.step(f"\u26a0\ufe0f {title}. {fix}", loud=True)
             self.chime("bad")
             self.discord.send(title, "**What to do:** " + fix + ("\n\nThe macro has stopped." if stopped else
                               "\n\nThe macro is still on and carries on by itself after that."), Discord.RED, ping=True)
@@ -3942,6 +4440,7 @@ class App(tk.Tk):
         if getattr(self, "_trouble", None):
             self._trouble = None
             self.log("Working again")
+            self.step("Working again")
             self.discord.send("Working again", "The macro found the game and carried on.")
 
     @staticmethod
@@ -3952,6 +4451,138 @@ class App(tk.Tk):
 
     # moved to another device, kicked by the game, same account twice, banned: going back in by itself would be wrong
     STAY_OUT = {"264", "267", "268", "273", "600"}
+
+    def go_lobby(self, limit=150):
+        """To the lobby from wherever the game is. Returns the screen it ended on: lobby, afk or None."""
+        t0 = time.time()
+        while time.time() - t0 < limit:
+            fr = self.frame()
+            at = self.vis.place(fr)
+            if at in ("lobby", "afk"):
+                return at
+            if at == "popup":
+                self.close_popup(fr)
+            elif at in ("match", "panel"):
+                self.leave_match()
+            elif at == "end":
+                self.tap(fr, "returntolobby")
+                self.pause(4)
+            elif at == "party":
+                self.tap(fr, "leaveparty")
+            elif at in ("challenge", "Story", "Legend", "modes"):
+                self.tap(fr, "back")
+            elif self.kicked(self.vis.words(fr)):
+                raise Dropped()
+            self.pause(1.6)
+        return None
+
+    def go_afk(self, limit=170):
+        """Walk to the AFK Chamber in the lobby and step in. Returns True once it is inside."""
+        at = self.go_lobby()
+        if at != "lobby":
+            return at == "afk"
+        self.pause(1.5)
+        t0, lost, pressed = time.time(), 0, 0
+        while time.time() - t0 < limit:
+            fr = self.frame()
+            ws = self.vis.words(fr)
+            at = self.vis.place(fr)
+            if at == "afk":
+                return True
+            if at == "popup":
+                self.close_popup(fr)
+                continue
+            focus_window(self.need_rect()[0])
+            if any(self.vis.near_word(t, "joinafk", .8) for t, _, _ in ws) and pressed < 6:
+                pressed += 1
+                self.log("Stepping into the AFK Chamber")
+                game_key("e", .25)
+                if self.until(lambda f: self.vis.place(f) == "afk", 28, 1.5):
+                    return True
+                continue
+            sign = [(x, y) for t, x, y in ws if "afk" in t and y < fr.oy + .62 * fr.h]
+            if sign:
+                # how far to turn: the picture is 70 degrees high
+                turn = np.degrees(np.arctan((sign[0][0] - fr.ox - fr.w / 2) / (.714 * fr.h)))
+                lost = 0
+                if abs(turn) > 3:
+                    game_key("left" if turn < 0 else "right", min(.7, max(.03, abs(turn) / 95)))
+                game_key("w", .9 if abs(turn) < 25 else .5)
+            elif lost == 0:  # the sign is up front on the left when you arrive, sometimes behind another player
+                game_key("left", .33)
+                game_key("w", .8)
+                lost = 1
+            else:  # look around
+                lost += 1
+                game_key("left", .45)
+                if lost % 9 == 0:
+                    game_key("w", .8)
+            self.pause(.35)
+        return False
+
+    def end_session(self, afk):
+        """End from the phone: stop the macro, close the game or leave the player in the AFK Chamber, then close this app."""
+        self.ending = True
+        try:
+            self.opening = False
+            if self.running():
+                self.stop_evt.set()
+                for _ in range(300):
+                    if not self.running():
+                        break
+                    time.sleep(.2)
+                time.sleep(1.0)
+            if afk:
+                self.stop_evt.clear()
+                self.speed = SPEEDS[self.set["speed"]] or self.pace()
+                self._screen_mode = False
+                self.ui(self.iconify)
+                self.set_state("afk")
+                self.step("Going to the AFK Chamber", pic=False)
+                there, why = False, "it didn't find the way there"
+                try:
+                    if not self.in_game(True):
+                        why = "Anime Incursion isn't open"
+                    else:
+                        there = self.go_afk()
+                except Dropped:
+                    why = "Roblox was disconnected"
+                except (Stopped, pyautogui.FailSafeException):
+                    why = "it was stopped on the PC"
+                except Exception as e:  # noqa: BLE001
+                    why = str(e) or type(e).__name__
+                if not there:
+                    self.log(f"AFK Chamber: {why}")
+                    self.step(f"\u26a0\ufe0f Couldn't get into the AFK Chamber: {why}. Nothing was closed. Press End session to try again.", loud=True)
+                    return
+                self.step("You're in the AFK Chamber. Closing the app", loud=True)
+            else:
+                closed = close_roblox() if IS_WIN else True
+                time.sleep(1.5)
+                self.step("Roblox is closed. Closing the app" if closed else "Roblox was already closed. Closing the app", loud=True, pic=False)
+            self.phone.finish()
+            self.ui(self.on_close)
+        finally:
+            self.ending = False
+            self.stop_evt.clear()
+            self.ui(lambda: self.mode == "afk" and (setattr(self, "mode", "idle"), self.deiconify()))
+
+    def close_popup(self, fr):
+        """Close what the game puts over the lobby after joining."""
+        p = self.vis.popup(fr)
+        if not p and self.vis.place(fr) == "afk":  # still in the AFK Chamber from last time
+            self.log("Leaving the AFK Chamber")
+            self.step("Leaving the AFK Chamber")
+            self.tap(fr, "returntolobby")
+            self.pause(6)
+            return True
+        if not p:
+            return False
+        self.log(f"Closing the {p[0]} page")
+        self.step(f"Closing the {p[0]} page")
+        self.click(*p[1])
+        self.pause(1.0)
+        return True
 
     def rejoin(self, fr):
         """Press Reconnect in Roblox's Disconnected box. Returns True if it pressed it."""
@@ -3975,6 +4606,7 @@ class App(tk.Tk):
         if getattr(self, "_trouble", None) != "rejoin":
             self._trouble = "rejoin"
             self.discord.send("Roblox disconnected", "Going back in by itself." + (f" (Error {code})" if code else ""), Discord.GOLD)
+        self.step("Roblox disconnected. Going back in", loud=True)
         self.log("Roblox disconnected" + (f" (error {code})" if code else "") + (f", rejoining in {wait} s" if wait else ", rejoining"))
         self.set_state("search")
         self.pause(wait or 1)
@@ -4084,10 +4716,14 @@ class App(tk.Tk):
                 nav = self.button(fr, "challenges")
                 if nav:
                     self.log("Opening Challenges")
+                    self.step("Opening the half-hourly challenges")
                 else:
                     nav = self.button(fr, "play")
                     if nav:
                         self.log("In the lobby, opening Play")
+                if getattr(fr, "_words", None) and self.close_popup(fr):
+                    last_nav, t0 = time.time() - 3.6, time.time()
+                    continue
                 if not nav and getattr(fr, "_words", None) and self.vis.place(fr) in ("Story", "Legend"):
                     ws = self.vis.words(fr)
                     raid = [y for t, x, y in ws if self.vis.near_word(t, "raid", .75)]
@@ -4150,6 +4786,7 @@ class App(tk.Tk):
                 self.pause(0.5)
         self.set_screen("Match in progress")
         self.log(f"Challenge {i + 1}: match started, waiting for the end...")
+        self.step(f"Challenge {i + 1} started")
 
         t0 = time.time()
         end, looked, autos = None, 0, 0
@@ -4183,6 +4820,7 @@ class App(tk.Tk):
             won = bool(self.vis.find(fr, "victory", 0.85)) or any(t == "victory" for t, _, _ in self.vis.words(fr))
             self.set_screen("Victory!" if won else "Match over")
             self.log(f"Challenge {i + 1}: {'Victory!' if won else 'match over (not a win)'}")
+            self.step(f"Challenge {i + 1} {'won' if won else 'lost'}")
         else:
             self.log(f"Challenge {i + 1}: timed out waiting, looking for Choose Stage")
         self.pause(1.5)  # let the rewards panel finish moving
@@ -4231,6 +4869,7 @@ class App(tk.Tk):
             fields.append((f"Since you pressed START ({self.sets} sets)", self.total.line(), False))
         good = all(q.cleared or not self.set["play"][i % NUM_STAGES] for i, q in enumerate(tabs))
         self.log(f"Set finished: {done} of {len(tabs)} done. Earned: {t.line()}")
+        self.step(f"Challenges finished, {done} of {len(tabs)} done. Earned: {t.line()}", loud=True)
         self.discord.send("Half-hourly challenges finished" if good else f"Half-hourly set over, {len(tabs) - done} not cleared",
                           "\n".join(text), Discord.GREEN if good else Discord.GOLD, fields, picture=self.wins_picture())
         self.chime("done")
@@ -4392,6 +5031,7 @@ class App(tk.Tk):
     def scout(self):
         """Go through both stage menus and write down what every stage pays and how fast it was beaten."""
         self.log("Looking at every stage to find the best one. This takes a minute or two.")
+        self.step("Looking at every stage to find the best one")
         rows, n, t0, level = [], 0, time.time(), 2
         for mode in STAGES:
             if not self.open_stages(mode):
@@ -4496,6 +5136,8 @@ class App(tk.Tk):
                 self.tap(fr, "story" if mode == "Story" else "legendstages")
             elif at == "lobby":
                 self.click(*self.vis.read_button(fr, "play"))
+            elif at in ("popup", "afk"):
+                self.close_popup(fr)
             elif at == "end":
                 self.press_choose_stage(self.vis.read_button(fr, "choose"))
             elif at == "panel":
@@ -4711,6 +5353,7 @@ class App(tk.Tk):
 
         try:
             start()
+            self.step("Side farm started: " + self.farm_name(q=job))
             self.all_good()
             began = time.time()
             checked = ended = False
@@ -4812,6 +5455,7 @@ class App(tk.Tk):
         if tally.wins or tally.lost or tally.items:
             self.count(self.farm_name(q=job), tally.wins, tally.lost, spent, tally.items)
             self.log(f"Side farm: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
+            self.step(f"Side farm finished: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
             self.discord.send("Side farm finished", f"{self.farm_name(q=job)}\nWon **{tally.wins}**"
                               + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(spent)}\n"
                               + (f"Next: {self.farm_name(q=self.job())}" if switch else "It kept losing, so it goes on with something easier." if eased else
@@ -4843,6 +5487,7 @@ class App(tk.Tk):
             self._maps_seen = False
             focus_window(rect[0])
             self.pause(1.5)
+            self.step("The macro is running", loud=True)
             attempts = {}
             misreads = 0
             while True:
@@ -4890,6 +5535,7 @@ class App(tk.Tk):
                 self.pause(1.0)
         except Stopped:
             self.log("Macro stopped.")
+            self.step("The macro stopped")
             self.discord.send("Macro stopped", "You stopped it.", Discord.GOLD)
         except pyautogui.FailSafeException:
             self.trouble("Stopped because the mouse touched a screen corner",
