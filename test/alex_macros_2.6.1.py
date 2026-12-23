@@ -35,10 +35,10 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.6"
+VERSION = "2.6.1"
 # newest first; shown inside the app after an update
 CHANGES = [
-    ("2.6", ["Side farm for an item: pick Trait Crystals, Ramen and more. It finds the best stage and knows the daily limit.",
+    ("2.6.1", ["Side farm for an item: pick Trait Crystals, Ramen and more. It finds the best stage and knows the daily limit.",
              "Collects your free login rewards. It never spends anything.",
              "START works in the middle of a match too."]),
     ("2.5", ["Plays the Daily and Weekly Challenge too. The weekly pays 10,000 gems.",
@@ -104,7 +104,7 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
-    "2.6": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
+    "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
            "It also collects your **free login rewards** and never spends anything.",
     "2.5": "**Daily and Weekly Challenges** play by themselves now, and the weekly alone pays 10,000 gems. If Roblox crashes, the app opens it again. "
            "**End session** can put the app to sleep, so you can start it again from your phone without a new link. You can also let it stop by itself at a time or at your gold goal.",
@@ -2241,10 +2241,13 @@ class Stages:
 
     def __init__(self, path):
         self.path, self.when, self.rows, self.caps, self.seen, self.ver = path, 0, [], {}, [], 0
+        self.got, self.got_day = {}, ""  # items from stages since the last look, for the daily limits
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
             rows = [r for r in d["rows"] if set(r) - {"items"} == {"mode", "map", "ch", "diff", "meter", "gold", "gems", "best"} and r["diff"] in (0, 1, 2) and r["meter"] in METERS]
             self.when, self.rows, self.seen = float(d["when"]), rows, [str(v) for v in d["seen"]]
+            if isinstance(d.get("got"), dict):
+                self.got, self.got_day = {str(k): int(v) for k, v in d["got"].items()}, str(d.get("got_day", ""))
             self.caps = {str(k): (int(v[0]), int(v[1]), float(v[2])) for k, v in d["caps"].items() if int(v[1]) in METERS and int(v[0]) in (0, 1, 2)}
         except Exception:
             self.when, self.rows, self.caps = 0, [], {}
@@ -2254,10 +2257,19 @@ class Stages:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"when": self.when, "rows": self.rows, "caps": self.caps, "seen": self.seen}), encoding="utf-8")
+            tmp.write_text(json.dumps({"when": self.when, "rows": self.rows, "caps": self.caps, "seen": self.seen, "got": self.got, "got_day": self.got_day}), encoding="utf-8")
             os.replace(tmp, self.path)
         except Exception:
             pass
+
+    def earned(self, items):
+        day = str(datetime.datetime.now(datetime.timezone.utc).date())
+        if day != self.got_day:
+            self.got, self.got_day = {}, day
+        for k, v in items.items():
+            if v > 0:
+                self.got[k] = self.got.get(k, 0) + v
+        self.save()
 
     def fresh(self):
         """Is the last look recent, and did it cover every map the game has now?"""
@@ -5458,6 +5470,8 @@ class App(tk.Tk):
     def count(self, name, won, lost, secs, items):
         """Add to the stats, and say so once when today's gold goal is reached."""
         self.history.add(name, won, lost, secs, items)
+        if name.startswith(tuple(m + ":" for m in STAGES)):
+            self.stages.earned(items)
         goal, today = self.set["goal"], datetime.date.today().isoformat()
         if goal and self.set["goal_day"] != today:
             gold = sum(r["items"].get("Gold", 0) for r in self.history.total(1).values())
@@ -5476,10 +5490,11 @@ class App(tk.Tk):
         most = max((r["items"][item][3] for r in self.stages.rows if item in (r.get("items") or {})), default=0)
         if not most:
             return False
-        seen = max(r["items"][item][2] for r in self.stages.rows if item in (r.get("items") or {}))
-        old = datetime.datetime.fromtimestamp(self.stages.when).date() != datetime.date.today()
-        got = sum(r["items"].get(item, 0) for r in self.history.total(1).values()) + getattr(self, "_item_now", 0)
-        return got >= most or (not old and seen >= most)
+        today = datetime.datetime.now(datetime.timezone.utc).date()  # the game's day starts at midnight UTC
+        fresh = datetime.datetime.fromtimestamp(self.stages.when, datetime.timezone.utc).date() == today
+        seen = max(r["items"][item][2] for r in self.stages.rows if item in (r.get("items") or {})) if fresh else 0
+        since = self.stages.got.get(item, 0) if self.stages.got_day == str(today) else 0
+        return seen + since + getattr(self, "_item_now", 0) >= most
 
     def ranking(self, aim):
         if aim == "item":
@@ -5589,7 +5604,7 @@ class App(tk.Tk):
                 n += info["chapters"]
         if not rows:
             raise FarmError("couldn't read what the stages pay")
-        self.stages.rows, self.stages.when, self._scouted = rows, time.time(), {}
+        self.stages.rows, self.stages.when, self._scouted, self.stages.got = rows, time.time(), {}, {}
         self.stages.seen = [f"{m}|{x}" for m, v in STAGES.items() for x in v["maps"]]
         self.stages.save()
         self.log(f"Read {len(rows)} stages in {span(time.time() - t0)}")
