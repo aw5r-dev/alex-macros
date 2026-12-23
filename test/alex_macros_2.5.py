@@ -35,9 +35,18 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.4"
+VERSION = "2.5"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.5", ["Plays the Daily and Weekly Challenge too. The weekly pays 10,000 gems.",
+             "Opens Roblox again by itself when it crashes.",
+             "End session can put the app to sleep, so your phone can start it again the next day.",
+             "Stop by itself: at a time, after some hours, or at your gold goal.",
+             "Side farm changes start after the match. No more STOP and START.",
+             "New page in Settings: More."]),
+    ("2.4.1", ["New button on Most gold and Most gems: it checks every stage on your account and shows your best ones right away.",
+             "The side farm then plays the top 3 for real and stays with the one that paid the most.",
+             "End session finds the game more reliably."]),
     ("2.4", ["End session button on your phone: it stops the macro, closes Roblox and the app, and removes your phone channel.",
              "Or let it leave your account in the AFK Chamber, so it keeps earning while the app is closed."]),
     ("2.3", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
@@ -83,8 +92,16 @@ DIFFS = ["Easy", "Hard", "Nightmare"]
 METERS = list(range(75, 251, 25))
 SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what one farm stage is made of
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
+STOPS = {"off": "Off", "h2": "After 2 hours", "h4": "After 4 hours", "h6": "After 6 hours", "h8": "After 8 hours", "h12": "After 12 hours",
+         "t0": "At midnight", "t2": "At 2 AM", "t4": "At 4 AM", "t6": "At 6 AM", "t8": "At 8 AM", "goal": "At my gold goal"}
+THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
+EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.5": "**Daily and Weekly Challenges** play by themselves now, and the weekly alone pays 10,000 gems. If Roblox crashes, the app opens it again. "
+           "**End session** can put the app to sleep, so you can start it again from your phone without a new link. You can also let it stop by itself at a time or at your gold goal.",
+    "2.4.1": "Not sure what to farm? Open **Side farm**, pick **Most gold** or **Most gems** and press **Find my best stage**. "
+             "It checks every map and chapter on your own account and shows your best ones in a few minutes.",
     "2.4": "New on your phone: **End session**. It stops the macro and asks what to do with your account: close Roblox, or **leave you in the AFK Chamber** to keep earning. "
            "Then it closes the app and removes your phone channel. New here? Type **/phone** to link your phone.",
     "2.3": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
@@ -216,6 +233,10 @@ def game_key(name, seconds=.12):
         time.sleep(seconds)
     finally:
         send(True)
+
+
+def open_link(link):
+    os.startfile(link)
 
 
 def close_roblox():
@@ -553,6 +574,41 @@ class Vision:
             self.cache.pop("title", None)  # that was a look-alike: don't let it steer the next search
             return None
         return t
+
+    def card(self, fr, kind):
+        """The Daily or Weekly card on the Challenge screen: (x, y, is its reward still there) or None. Unsure about the reward: None as the third."""
+        self.words(fr)
+        spot = {}
+        for t, a, b, y in fr._boxes:
+            for k in ("daily", "weekly"):
+                if self.near_word(t, k + "challenge", .86):
+                    spot[k] = (a, (a + b) / 2, y)
+        if len(spot) < 2 or abs(spot["daily"][2] - spot["weekly"][2]) > .03 * fr.h:
+            return None
+        p = spot["weekly"][0] - spot["daily"][0]  # from one card to the next
+        if p < 60:
+            return None
+        a, x, y = spot[kind]
+        said = None
+        for t, l, r, v in fr._boxes:
+            m = re.fullmatch(r"[a-z]{5,8}([0o1il])[1il]?1", t)
+            if m and a + .3 * p < (l + r) / 2 < a + .97 * p and .05 * p < v - y < .3 * p:
+                said = m[1] not in "0o"
+        c = fr.rgb[max(0, int(y - fr.oy + .07 * p)):int(y - fr.oy + .24 * p), max(0, int(a - fr.ox + .52 * p)):int(a - fr.ox + .93 * p)].astype(np.int16)
+        if not c.size:
+            return None
+        r, g, b = c[..., 0], c[..., 1], c[..., 2]
+        green = int(((g > 175) & (r < 185) & (b < 185) & (g - r > 55) & (g - b > 45)).sum())
+        red = int(((r > 190) & (g < 165) & (b < 165) & (r - g > 60) & (r - b > 55)).sum())
+        need = .0009 * p * p
+        look = True if green > need and green > 3 * red else False if red > need and red > 3 * green else None
+        return x, y, look if said is None or look is None or said == look else None
+
+    def card_open(self, fr, kind):
+        """Is this the page of the Daily or Weekly Challenge? Its big title starts with that word."""
+        ws = self.words(fr)
+        chap = [y for t, x, y in ws if self.near_word(t, "chapters", .85)]
+        return bool(chap) and any(t.startswith(kind) and "challenge" not in t and len(t) > len(kind) + 3 and y > chap[0] for t, x, y in ws)
 
     def party(self, fr, fast=True):
         """The Party screen shown after Create Room in the lobby: returns its Start button or None.
@@ -1702,7 +1758,7 @@ class Phone:
     """Buttons on the player's phone. The Discord bot writes what was pressed into one message in a private channel;
     this reads that message every few seconds, does it, and writes back how things are going."""
     URL = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,22}/[\w-]{30,120}/messages/\d{15,22}$")
-    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|off)|end-(?:close|afk)):([0-9a-f]{8})`")
+    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|off)|(?:end|nap)-(?:close|afk)|stop_by-(?:off|goal|[ht]\d{1,2})|stop_then-(?:afk|close|stop)):([0-9a-f]{8})`")
 
     def __init__(self, app):
         self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
@@ -1718,7 +1774,10 @@ class Phone:
                                           {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"},
                                           {"type": 2, "style": 2, "label": "End session", "emoji": {"name": "\U0001f3c1"}, "custom_id": "phone:end"}]},
                {"type": 1, "components": [{"type": 3, "custom_id": "phone:farm", "placeholder": "Side farm", "options": [
-                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("off", "Off"))]}]}]
+                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("off", "Off"))]}]},
+               {"type": 1, "components": [{"type": 3, "custom_id": "phone:auto", "placeholder": "Stop by itself", "options": [
+                   {"label": "Stop by itself: " + n, "value": "stop_by-" + v} for v, n in STOPS.items()] + [
+                   {"label": "Then: " + n, "value": "stop_then-" + v} for v, n in THENS.items()]}]}]
 
     def note(self, text, loud=False, picture=None):
         try:
@@ -1798,12 +1857,13 @@ class Phone:
         farm = "Off" if not q["farm_on"] else {"gold": "Most gold", "gems": "Most gems"}.get(q["farm_aim"]) or a.farm_name()
         if busy and a.aim != "mine" and a._auto:
             farm += f"\n{a.farm_name(q=a._auto)}"
-        return {"title": "\u26ab The app is closed" if closed else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
+        return {"title": "\u26ab The app is closed" if closed else "\U0001f634 Asleep" if a.napping and not busy and not a.opening else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
                 "description": ("Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}") + ("\n\n" + "\n".join(self.steps) if self.steps else ""),
                 **({"image": {"url": "attachment://game.jpg"}} if self.pic else {}),
                 "color": Discord.GREEN if busy else Discord.GOLD,
                 "fields": [{"name": "Today", "value": f"{won} won\n{day.get('Gold', 0):,} gold\n{day.get('Gems', 0):,} gems", "inline": True},
-                           {"name": "Side farm", "value": farm, "inline": True}],
+                           {"name": "Side farm", "value": farm, "inline": True}]
+                + ([{"name": "Stops by itself", "value": f"{STOPS[q['stop_by']]}\nThen: {THENS[q['stop_then']]}", "inline": True}] if q["stop_by"] != "off" else []),
                 "footer": {"text": f"Alex Macros {VERSION}"}, "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
 
     def do(self, what):
@@ -1816,12 +1876,14 @@ class Phone:
             return ("Here is your game." if pic else "Couldn't take a picture right now."), pic
         if a.ending:
             return "It is ending your session. That can take a minute or two.", None
-        if what.startswith("end-"):
-            if what == "end-afk" and pc_locked():
+        if what.startswith("stop_"):
+            return self.auto(*what.split("-")), None
+        if what.startswith(("end-", "nap-")):
+            if what[4:] == "afk" and pc_locked():
                 return "Your PC is on the lock screen, so it can't walk to the AFK Chamber. Nothing was closed.", None
             a.ending = True
             a.log("Ending the session from your phone")
-            threading.Thread(target=a.end_session, args=(what == "end-afk",), daemon=True).start()
+            threading.Thread(target=a.end_session, args=(what[4:] == "afk", what[:3] == "nap"), daemon=True).start()
             return "Ending your session. The last steps show up here.", None
         if what in ("start", "stop"):
             if what == "stop" and a.opening:
@@ -1846,13 +1908,33 @@ class Phone:
             a.log(f"{'Started' if what == 'start' else 'Stopped'} from your phone")
             return ("Started." if what == "start" else "Stopped.") if a.running() == (what == "start") else "It is stopping.", None
         aim = what[5:]
-        a.set["farm_on"] = aim != "off"
+        a.set["farm_on"], a._farm_touch = aim != "off", 0
         if aim != "off":
             a.set["farm_aim"] = aim
         a.ui(a.save_settings)
         a.log("Side farm changed from your phone")
         t = "Side farm is off." if aim == "off" else f"Side farm: {dict(mine='My pick', gold='Most gold', gems='Most gems')[aim]}."
-        return t + (" Press Stop and Start to use it now." if a.running() else ""), None
+        return t + (" It switches after this match." if a.running() else ""), None
+
+    def auto(self, key, value):
+        """Stopping by itself, changed from the phone."""
+        a, q = self.app, self.app.set
+        if value == "goal" and not q["goal"]:
+            return "Set a daily gold goal first: open the app on your PC, then Stats."
+        if (STOPS if key == "stop_by" else THENS).get(value) is None:
+            return "That isn't possible in this version."
+        if value == "goal" and q["goal_day"] == datetime.date.today().isoformat():
+            return "You already reached today's gold goal, so there is nothing to wait for."
+        q[key] = value
+        if key == "stop_by":
+            a.plan_stop()
+        a.ui(a.save_settings)
+        a.log("Stopping by itself changed from your phone")
+        if q["stop_by"] == "off":
+            return "It doesn't stop by itself." + (f" When you turn that on, it does this: {THENS[q['stop_then']]}." if key == "stop_then" else "")
+        then = {"afk": "leaves you in the AFK Chamber", "close": "closes Roblox", "stop": "just stops"}[q["stop_then"]]
+        when = STOPS[q["stop_by"]].replace("At my", "when you reach your").replace("At", "at").replace("After", "after")
+        return f"The macro stops {when}, then {then}." + ("" if a.running() or q["stop_by"][0] != "h" else " The hours count from when you press Start.")
 
     def _work(self):
         slow = 0.0
@@ -2108,6 +2190,14 @@ def span_long(secs):
 
 class Dropped(Exception):
     """Roblox lost the connection."""
+
+
+class Gone(Dropped):
+    """The Roblox window is gone: it crashed or was closed."""
+
+
+class Enough(Exception):
+    """The time or goal the player picked for stopping is reached."""
 
 
 class Late(Exception):
@@ -2673,7 +2763,8 @@ class App(tk.Tk):
         self.set = {"timeout": 6, "buffer": 5, "speed": "Auto", "webhook": "", "user_id": "", "seen": "",
                     "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100,
                     "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "phone": "", "phone_uid": "", "phone_old": [], "rejoin": True, "play": [True] * NUM_STAGES,
-                    "look": "auto", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {}}
+                    "look": "auto", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {},
+                    "daily": True, "weekly": True, "reopen": True, "chamber": False, "stop_by": "off", "stop_then": "afk"}
         self.small, self.small_key, self.tab, self.btab, self.thumbs, self.look = None, None, 0, 0, {}, {}
         self.resp, self.pics, self._moved_at, self._ours = None, [], 0.0, 0.0
         self.history, self.period, self.slots, self.farm_i, self.farm_used = History(APP_DIR / "history.json"), 0, [], 0, 0.0
@@ -2683,7 +2774,9 @@ class App(tk.Tk):
         self.apply_look()
 
         self.discord = Discord(self.set, self.log)
-        self.opening = self.ending = False
+        self.opening = self.ending = self.napping = False
+        self.extra, self._goal_hit, self._stop_at, self._farm_now, self._why = None, False, None, None, None
+        self.only_scan, self.scan_note = False, ""
         self.phone = Phone(self)
 
         # what the window shows
@@ -3069,6 +3162,7 @@ class App(tk.Tk):
 
     def open_game(self, limit=420, again=200):
         """Open Roblox straight into the game, wait until it has loaded, then start the macro."""
+        self.napping = False
         self.opening, t0, tries, good, shown = True, time.time(), 0, 0, 0
         self.set_state("open")
         try:
@@ -3076,7 +3170,7 @@ class App(tk.Tk):
                 if tries == 0 or (tries < 2 and time.time() - t0 > again and not window_candidates()):  # nothing at all came up
                     tries += 1
                     try:
-                        os.startfile(GAME_LINK)
+                        open_link(GAME_LINK)
                     except Exception as e:  # noqa: BLE001
                         self.log(f"Roblox didn't open: {e}")
                         break
@@ -3096,6 +3190,7 @@ class App(tk.Tk):
                     self.ui(lambda: self.running() or self.toggle())
                     return
             if self.opening:
+                self.only_scan = False
                 self.trouble("Couldn't get into the game", "Press Show the game on your phone to see where it is stuck. Roblox may need an update or a sign-in on your PC.")
         finally:
             self.opening = False
@@ -3105,6 +3200,10 @@ class App(tk.Tk):
     def headline(self):
         left = self.timer_left()
         clock = None if left is None else f"{int(left) // 60}:{int(left) % 60:02d}"
+        if self.mode == "play" and getattr(self, "extra", None):
+            return self.extra.split()[0], self.phase or "On it"
+        if self.mode == "chamber":
+            return clock or "AFK Chamber", "waiting in the AFK Chamber"
         if self.mode == "play" and self.current is not None:
             return f"Challenge {self.current + 1}", self.phase or "On it"
         if self.mode == "farm":
@@ -3113,6 +3212,10 @@ class App(tk.Tk):
             return clock or "All done", "until new challenges" if clock else "waiting for new challenges"
         if self.mode == "search":
             return "Looking", "Open the Challenge screen in the game"
+        if self.mode == "scan":
+            return "Finding your best", self.phase or "Looking at every stage"
+        if self.napping and self.mode == "idle":
+            return "Asleep", "Press START, or Start on your phone"
         if self.mode == "afk":
             return "Ending", "Going to the AFK Chamber"
         if self.mode == "open":
@@ -3176,7 +3279,7 @@ class App(tk.Tk):
 
     def make_sheet(self):
         S, hot = self.S, self.hot
-        key = (self.page, hot, json.dumps(self.set), self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
+        key = (self.page, hot, json.dumps(self.set), self.scan_note, self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -3287,8 +3390,8 @@ class App(tk.Tk):
 
     def settings_page(self, im, d, H, button):
         S, q = self.S, self.set
-        for i, lab in enumerate(("Macro", "Looks", "Help")):
-            button(f"tab{i}", 180 + i * 72, 43, 180 + i * 72 + 68, 73, lab, self.tab == i)
+        for k, (i, lab) in enumerate(((0, "Macro"), (3, "More"), (1, "Looks"), (2, "Help"))):
+            button(f"tab{i}", 169 + k * 56.5, 43, 169 + k * 56.5 + 53.5, 73, lab, self.tab == i)
 
         def label(y, lab, note=""):
             self.text(d, 28, y, lab, 16, CREAM, anchor="lm", shadow=False)
@@ -3323,6 +3426,27 @@ class App(tk.Tk):
             switch("ease", 425, q["ease"])
             if self.note:
                 self.text(d, 28, 460, self.note, 13, GOLD, anchor="lm", shadow=False)
+        elif self.tab == 3:
+            label(108, "Big challenges", "Once a day and once a week")
+            button("daily", 214, 91, 300, 125, "Daily", q["daily"])
+            button("weekly", 306, 91, 392, 125, "Weekly", q["weekly"])
+            label(162, "Open Roblox again", "When it crashes or closes by itself")
+            switch("reopen", 171, q["reopen"])
+            label(216, "Wait in the AFK Chamber", "Earns between sets when the side farm is off")
+            switch("chamber", 225, q["chamber"])
+            d.line([28 * S, 262 * S, 392 * S, 262 * S], fill=(*BTN, 255), width=max(1, int(S)))
+            label(290, "Stop by itself")
+            button("stop_by-", 170, 273, 202, 307, "–")
+            button("stop_by+", 360, 273, 392, 307, "+")
+            self.text(d, 281, 290, STOPS[q["stop_by"]], 15.5, GOLD, shadow=False)
+            label(336, "Then")
+            for i, (k, lab) in enumerate(THENS.items()):
+                button("then" + str(i), 74 + i * 107, 319, 74 + i * 107 + 104, 353, lab, q["stop_then"] == k)
+            tip = self.note or ("Set a daily gold goal first, on the Stats page." if q["stop_by"] == "goal" and not q["goal"] else
+                                "Off: it runs until you stop it." if q["stop_by"] == "off" else
+                                "The hours count from when you press START. It finishes the match first." if q["stop_by"][0] == "h" else "It finishes the match first.")
+            for i, ln in enumerate(self.wrap(tip + ("" if q["stop_then"] == "stop" or q["stop_by"] == "off" else " The app stays open in the background, so your phone can start it again."), 13, 364)[:3]):
+                self.text(d, 28, 384 + i * 18, ln, 13, SOFT, anchor="lm", shadow=False)
         elif self.tab == 1:
             for i, (k, lab) in enumerate(LOOKS):
                 x, on = 28 + i * 93, q["look"] == k
@@ -3589,7 +3713,7 @@ class App(tk.Tk):
         d.rounded_rectangle([28 * S, top * S, 392 * S, 462 * S], radius=14 * S, fill=(*BOX, 255))
         self.text(d, 44, top + 18, self.farm_name(), 13.5, GOLD if on else SOFT, anchor="lm", shadow=False)
         tip = ("It is off. Switch it on to farm between half-hourly sets." if not on else
-               "Press STOP and START to use a change you make now." if self.running() else
+               "A change you make now starts after this match." if self.running() else
                f"Stage {q['farm_slot'] + 1} of {sum(used)}, they take turns. It goes back when new challenges are out." if many else
                "Starts after the challenges and goes back when new ones are out. Press + to let more stages take turns.")
         for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:3]):
@@ -3620,21 +3744,24 @@ class App(tk.Tk):
             self.text(d, 382, y + 13, f"{round(o['rate'], -2 if o['rate'] > 999 else -1):,.0f}", 15, GOLD, "f_num", "rm", shadow=False)
             self.text(d, 382, y + 29, "measured" if o["real"] else "guess", 10.5, SOFT, anchor="rm", shadow=False)
         if not top:
-            d.rounded_rectangle([28 * S, 154 * S, 392 * S, 330 * S], radius=14 * S, fill=(*BOX, 255))
-            for i, ln in enumerate(self.wrap(f"It hasn't looked yet. When the challenges are done, it opens the game's stage menus and reads what every map and chapter pays "
-                                             f"and your best time on it. Then it farms the one that gives the most {aim} an hour. "
-                                             "The look takes a minute or two, and it remembers it for 3 days.", 13.5, 330)[:9]):
-                self.text(d, 46, 176 + i * 19, ln, 13.5, SOFT, anchor="lm", shadow=False)
+            d.rounded_rectangle([28 * S, 154 * S, 392 * S, 400 * S], radius=14 * S, fill=(*BOX, 255))
+            self.text(d, UW / 2, 182, "Which stage pays you the most?", 17, CREAM, "f_num", shadow=False)
+            for i, ln in enumerate(self.wrap("It opens the stage menus in your game and reads what every map and chapter pays you, and how fast you beat it. "
+                                             "Then it lists the best ones for gold and for gems. No matches are played. It takes 2 to 4 minutes.", 13.5, 330)[:6]):
+                self.text(d, 46, 210 + i * 19, ln, 13.5, SOFT, anchor="lm", shadow=False)
+            button("farm_look", 46, 318, 374, 360, f"Find my best {aim.replace('gems', 'gem')} stage", True)
+            for i, ln in enumerate(self.wrap(self.scan_note or "Be in the lobby, with your best team on.", 12.5, 330)[:2]):
+                self.text(d, UW / 2, 376 + i * 15, ln, 12.5, GOLD if self.scan_note else SOFT, shadow=False)
         w = self.stages.when
         day = datetime.datetime.fromtimestamp(w) if w else None
-        note = "Looks at the maps when you start" if not day else "Looked " + ("today" if day.date() == datetime.date.today() else day.strftime("%b %d")) + day.strftime(" at %I:%M %p").replace(" 0", " ")
+        note = "" if not top else "Looks again when the side farm starts" if not day else "Looked " + ("today" if day.date() == datetime.date.today() else day.strftime("%b %d")) + day.strftime(" at %I:%M %p").replace(" 0", " ")
         self.text(d, 28, 387, note, 12.5, SOFT, anchor="lm", shadow=False)
-        if day:
-            button("farm_look", 276, 371, 392, 403, "Look again")
+        if top:
+            button("farm_look", 276, 371, 392, 403, "Check again")
         d.rounded_rectangle([28 * S, 411 * S, 392 * S, 462 * S], radius=14 * S, fill=(*BOX, 255))
-        tip = ("It is off. Switch it on to farm between half-hourly sets." if not q["farm_on"] else
-               "Press STOP and START to use a change you make now." if self.running() and self.aim != aim else
-               "A guess comes from what a win pays and your best time. After some farming it uses your real numbers.")
+        tip = (self.scan_note if self.scan_note and top else "It is off. Switch it on to farm between half-hourly sets." if not q["farm_on"] else
+               "A change you make now starts after this match." if self.running() and self.aim != aim else
+               "First it plays the top 3 for real, half an hour each. Then it stays with the one that paid you the most.")
         for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:2]):
             self.text(d, 44, 428 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
 
@@ -3670,14 +3797,13 @@ class App(tk.Tk):
             H[name] = (a, b, c, e)
 
     def farm_click(self, n):
-        q = self.set
+        q, self._farm_touch = self.set, time.time()
         if n == "farm_on":
             q["farm_on"], self.drop = not q["farm_on"], None
         elif n.startswith("farm_aim"):
             q["farm_aim"], self.drop = AIMS[int(n[8:])], None
         elif n == "farm_look":
-            self.stages.when, self.stages.caps = 0, {}
-            self.stages.save()
+            self.find_best()
         elif n.startswith("farm_s") and n[6:].isdigit():
             self.save_settings()
             i, self.drop = int(n[6:]), None
@@ -3706,6 +3832,40 @@ class App(tk.Tk):
         else:
             self.drop = None if self.drop == n else n
         self.save_settings()
+
+    def find_best(self):
+        """The button on Most gold / Most gems: go through every stage now and show which ones pay this player the most."""
+        self.stages.caps = {}
+        if self.running() or self.opening or self.ending:
+            self.stages.when, self.scan_note = 0, "It looks again the next time the side farm starts."
+            self.stages.save()
+            return
+        self.only_scan, self.scan_note = True, ""
+        self.log("Finding the best stages for you")
+        if IS_WIN and not window_candidates():
+            self.opening = True
+            threading.Thread(target=self.open_game, daemon=True).start()
+        else:
+            self.toggle()
+
+    def scan_only(self):
+        """Look at every stage, then show the list."""
+        self.set_state("scan")
+        self.set_screen("Opening the stage menu")
+        self.stages.when = 0
+        try:
+            self.scout()
+            best = {a: self.ranking(a)[:1] for a in AIMS[1:]}
+            for a, o in best.items():
+                if o:
+                    self.log(f"Best for {a}: {self.farm_name(q=o[0]['job'])}, about {round(o[0]['rate'], -2):,.0f} an hour")
+            self.scan_note = "Done. The first one is your best." + ("" if self.set["farm_on"] else " Switch the side farm on to play it.")
+            self.step("Found your best stages" + "".join(f"\nMost {a}: {self.farm_name(q=o[0]['job'])}" for a, o in best.items() if o), loud=True)
+            self.chime("done")
+        except (Dropped, FarmError) as e:
+            why = "Roblox was disconnected" if isinstance(e, Dropped) else f"It {e}"
+            self.log(f"Finding the best stages: {why}")
+            self.scan_note = f"{why}. Go to the lobby in the game, then press the button again."
 
     def open_page(self, name):
         self.page, self.page_open, self.scroll, self.sheet_key, self.hot, self.note, self.drop = name, True, 0, None, None, "", None
@@ -3767,7 +3927,7 @@ class App(tk.Tk):
             if self.ending:
                 self.stop_evt.set()
             elif self.opening:
-                self.opening = False
+                self.opening = self.only_scan = False
             elif IS_WIN and not self.running() and not window_candidates():  # Roblox is closed: open it first
                 self.log("Roblox is closed. Opening it")
                 self.opening = True
@@ -3784,7 +3944,15 @@ class App(tk.Tk):
             self.restart()
         elif n.startswith("per") and n[3:].isdigit():
             self.period = int(n[3:])
-        elif n in ("rejoin", "mouse", "sound", "tester", "pics", "ease"):
+        elif n in ("stop_by+", "stop_by-"):
+            ks = list(STOPS)
+            self.set["stop_by"] = ks[(ks.index(self.set["stop_by"]) + (1 if n[-1] == "+" else -1)) % len(ks)]
+            self.plan_stop()
+            self.save_settings()
+        elif n.startswith("then") and n[4:].isdigit():
+            self.set["stop_then"] = list(THENS)[int(n[4:])]
+            self.save_settings()
+        elif n in ("rejoin", "mouse", "sound", "tester", "pics", "ease", "daily", "weekly", "reopen", "chamber"):
             self.set[n] = not self.set[n]
             self.save_settings()
             if n == "sound" and self.set[n]:
@@ -3965,8 +4133,14 @@ class App(tk.Tk):
                 self.set["farm_aim"] = d["farm_aim"]
             for k in ("rejoin", "sound", "mouse", "pics", "ease"):
                 self.set[k] = bool(d.get(k, True))
-            for k in ("small", "tester"):
+            for k in ("daily", "weekly", "reopen"):
+                self.set[k] = bool(d.get(k, True))
+            for k in ("small", "tester", "chamber"):
                 self.set[k] = bool(d.get(k, False))
+            if d.get("stop_by") in STOPS:
+                self.set["stop_by"] = d["stop_by"]
+            if d.get("stop_then") in THENS:
+                self.set["stop_then"] = d["stop_then"]
             if d.get("look") in dict(LOOKS):
                 self.set["look"] = d["look"]
             if d.get("goal") in GOALS:
@@ -4247,6 +4421,9 @@ class App(tk.Tk):
         self._force_screen = False
         self.stop_evt.clear()
         self.close_page()
+        if self.napping:
+            self.napping = False
+            self.awake(False)
         self.mode = "start"
         self.worker = threading.Thread(target=self.macro, args=(self.set["timeout"] * 60, self.set["buffer"]), daemon=True)
         if self.set["small"]:
@@ -4260,6 +4437,9 @@ class App(tk.Tk):
         self.grow()
         self.deiconify()
         self.lift()
+        if self.only_scan:
+            self.only_scan = False
+            self.open_page("farm")
 
     # ---------------------------------------------------------------- worker bits
     def pause(self, seconds):
@@ -4278,8 +4458,14 @@ class App(tk.Tk):
                 user32.ShowWindow(hwnd, 9)
             rect = self.get_rect()
             if rect:
-                self._screen_mode = False
+                self._screen_mode, self._had = False, True
                 return rect
+            if getattr(self, "_had", False) and self.set["reopen"]:  # it was there before
+                if time.time() - t0 > 10:
+                    raise Gone()
+                if self.stop_evt.wait(.5):
+                    raise Stopped()
+                continue
             if getattr(self, "_screen_mode", False):
                 w, h = pyautogui.size()
                 return None, 0, 0, w, h
@@ -4520,8 +4706,10 @@ class App(tk.Tk):
             self.pause(.35)
         return False
 
-    def end_session(self, afk):
-        """End from the phone: stop the macro, close the game or leave the player in the AFK Chamber, then close this app."""
+    def end_session(self, afk, nap=False):
+        """Stop the macro, then close the game or leave the player in the AFK Chamber. After that this app closes,
+        or (nap) stays in the background so the phone can start it again."""
+        done = "The app is asleep. Press Start whenever you want" if nap else "Closing the app"
         self.ending = True
         try:
             self.opening = False
@@ -4541,7 +4729,7 @@ class App(tk.Tk):
                 self.step("Going to the AFK Chamber", pic=False)
                 there, why = False, "it didn't find the way there"
                 try:
-                    if not self.in_game(True):
+                    if not any(self.in_game(True) or self.stop_evt.wait(2) for _ in range(7)):  # our own window may still be in front
                         why = "Anime Incursion isn't open"
                     else:
                         there = self.go_afk()
@@ -4555,17 +4743,53 @@ class App(tk.Tk):
                     self.log(f"AFK Chamber: {why}")
                     self.step(f"\u26a0\ufe0f Couldn't get into the AFK Chamber: {why}. Nothing was closed. Press End session to try again.", loud=True)
                     return
-                self.step("You're in the AFK Chamber. Closing the app", loud=True)
+                self.step(f"You're in the AFK Chamber. {done}", loud=True)
             else:
                 closed = close_roblox() if IS_WIN else True
                 time.sleep(1.5)
-                self.step("Roblox is closed. Closing the app" if closed else "Roblox was already closed. Closing the app", loud=True, pic=False)
+                self.step(("Roblox is closed. " if closed else "Roblox was already closed. ") + done, loud=True, pic=False)
+            if nap:
+                self.log("Asleep. Press START, or Start on your phone")
+                self.napping = True
+                self.ui(self.awake, True, False)  # the PC stays on, or the phone couldn't reach it
+                return
             self.phone.finish()
             self.ui(self.on_close)
         finally:
             self.ending = False
             self.stop_evt.clear()
-            self.ui(lambda: self.mode == "afk" and (setattr(self, "mode", "idle"), self.deiconify()))
+            self.ui(lambda: self.mode == "afk" and (setattr(self, "mode", "idle"), self.napping or self.deiconify()))
+
+    def reopen(self):
+        """Roblox closed while the macro runs: open the game again and carry on."""
+        if time.time() - self._moved_at < 15:  # someone is at the PC, so that was on purpose
+            self._why = "Roblox was closed while you were using the PC, so the macro stopped"
+            raise Stopped()
+        now = time.time()
+        self._opens = [t for t in getattr(self, "_opens", []) if now - t < 3600] + [now]
+        if len(self._opens) > 4:
+            raise RuntimeError("Roblox keeps closing")
+        if pc_locked():
+            raise RuntimeError("Roblox closed, and the PC is on the lock screen")
+        self.log("Roblox closed. Opening it again")
+        self.set_state("open")
+        self.step("Roblox closed. Opening it again", loud=True, pic=False)
+        self.discord.send("Roblox closed", "Opening it again and going back in by itself.", Discord.GOLD)
+        t0, tries = time.time(), 0
+        while time.time() - t0 < 420:
+            if tries == 0 or (tries < 3 and time.time() - t0 > 180 * tries and not window_candidates()):
+                tries += 1
+                try:
+                    open_link(GAME_LINK)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"Roblox didn't open: {e}")
+            self.pause(5)
+            if self.in_game(True):
+                self._had, self._rejoins = True, []
+                self.log("Back in the game")
+                self.step("Back in the game", loud=True)
+                return
+        raise RuntimeError("Couldn't get back into the game")
 
     def close_popup(self, fr):
         """Close what the game puts over the lobby after joining."""
@@ -4701,6 +4925,8 @@ class App(tk.Tk):
         told = False
         last_nav = asked = 0
         while True:
+            if self.end_due():
+                raise Enough()
             fr = self.frame()
             title = self.vis.challenge(fr)
             if title:
@@ -4743,10 +4969,12 @@ class App(tk.Tk):
                 told = True
             self.pause(1.2)
 
-    def play(self, i, tab):
+    def play(self, i, tab, name=None):
+        who = name or f"Challenge {i + 1}"
+        self.extra = name
         self.set_state("play", i)
         self.set_screen("Opening it")
-        self.log(f"Challenge {i + 1}: opening")
+        self.log(f"{who}: opening")
         focus_window(self.need_rect()[0])
         self.click(tab.x, tab.y)
         self.pause(0.25)
@@ -4758,19 +4986,19 @@ class App(tk.Tk):
             room = self.until(lambda f: self.button(f, "create"), 8)
             if not room:
                 if attempt == 0 and self.vis.challenge(self.frame()):
-                    self.log(f"Challenge {i + 1}: the game is slow, trying again")
+                    self.log(f"{who}: the game is slow, trying again")
                     self.speed = max(self.speed, 1.5)
                     self.click(tab.x, tab.y)
                     continue
-                self.log(f"Challenge {i + 1}: no Create Room button found - skipping.")
+                self.log(f"{who}: no Create Room button found - skipping.")
                 return False
             self.click(*room, measure=True)
-            self.log(f"Challenge {i + 1}: Create Room clicked")
+            self.log(f"{who}: Create Room clicked")
             if self.until(lambda f: not self.vis.challenge(f), 6):
                 started = True
                 break
         if not started:
-            self.log(f"Challenge {i + 1}: couldn't start - moving on.")
+            self.log(f"{who}: couldn't start - moving on.")
             return False
 
         # From the lobby a Party screen comes first and needs Start; from inside a match it goes straight in.
@@ -4778,15 +5006,15 @@ class App(tk.Tk):
         while time.time() - t0 < 10:
             start = self.button(self.frame(), "start", every=1.5)
             if start:
-                self.log(f"Challenge {i + 1}: Party screen - clicking Start")
+                self.log(f"{who}: Party screen - clicking Start")
                 self.click(*start)
                 self.pause(2.5)
                 t0 = time.time()
             else:
                 self.pause(0.5)
         self.set_screen("Match in progress")
-        self.log(f"Challenge {i + 1}: match started, waiting for the end...")
-        self.step(f"Challenge {i + 1} started")
+        self.log(f"{who}: match started, waiting for the end...")
+        self.step(f"{who} started")
 
         t0 = time.time()
         end, looked, autos = None, 0, 0
@@ -4812,17 +5040,17 @@ class App(tk.Tk):
             self.pause(1.5)
 
         if end == "back":
-            self.log(f"Challenge {i + 1}: back on the Challenge screen.")
+            self.log(f"{who}: back on the Challenge screen.")
             self.tally.unread += 1
             return True
         won = False
         if end == "ended":
             won = bool(self.vis.find(fr, "victory", 0.85)) or any(t == "victory" for t, _, _ in self.vis.words(fr))
             self.set_screen("Victory!" if won else "Match over")
-            self.log(f"Challenge {i + 1}: {'Victory!' if won else 'match over (not a win)'}")
-            self.step(f"Challenge {i + 1} {'won' if won else 'lost'}")
+            self.log(f"{who}: {'Victory!' if won else 'match over (not a win)'}")
+            self.step(f"{who} {'won' if won else 'lost'}")
         else:
-            self.log(f"Challenge {i + 1}: timed out waiting, looking for Choose Stage")
+            self.log(f"{who}: timed out waiting, looking for Choose Stage")
         self.pause(1.5)  # let the rewards panel finish moving
         pos = self.until(lambda f: self.button(f, "choose", every=1.5), 30)
         if not pos:
@@ -4841,6 +5069,46 @@ class App(tk.Tk):
             self.log("Rewards: " + ", ".join(f"{v if v > 0 else '?'} {k}" for k, v in got.items()))
         self.press_choose_stage(pos)
         return won
+
+    def extras(self, fr):
+        """The Daily and the Weekly Challenge, when their reward is still there. Returns True if it played one."""
+        for kind, name in EXTRA.items():
+            if not self.set[kind] or time.time() < self._extra_wait.get(kind, 0):
+                continue
+            c = self.vis.card(fr, kind)
+            if not c or not c[2]:
+                continue
+            self.log(f"{name}: its reward is still there")
+            self.click(c[0], c[1])
+            self.pause(.8)
+            if not self.until(lambda f: self.vis.card_open(f, kind), 10):  # noqa: B023
+                self._extra_wait[kind] = time.time() + 1200
+                self.log(f"{name}: its page didn't open, trying again later")
+                return True
+            keep, self.tally, t0, self._dropped = self.tally, Tally(), time.time(), False
+            try:
+                won = self.play(None, Tab(c[0], c[1], False, 1.0), name)
+            finally:
+                got, self.tally, self.extra = self.tally, keep, None
+                self.pics = self.pics[:-1] if got.wins else self.pics
+            if self._dropped:
+                return True
+            if got.wins or got.lost:
+                self.count(name, got.wins, got.lost, time.time() - t0, got.items)
+            if won and got.wins:
+                self.total.add(got.items)
+                self.step(f"{name} done. Earned: {got.line()}", loud=True)
+                self.discord.send(f"{name} done", "Its reward is yours.", Discord.GREEN, got.fields())
+                self._extra_tries[kind] = 0
+                self._extra_wait[kind] = time.time() + 900
+            else:
+                n = self._extra_tries[kind] = self._extra_tries.get(kind, 0) + 1
+                if n >= 2:
+                    self._extra_tries[kind], self._extra_wait[kind] = 0, time.time() + 10 * 3600
+                    self.step(f"{name}: couldn't win it twice. It tries again in 10 hours")
+                    self.discord.send(f"{name} not won", "It lost twice, so it leaves it for now and tries again in 10 hours. Stronger units help.", Discord.GOLD)
+            return True
+        return False
 
     def no_autoplay(self):
         self.trouble("AutoPlay is off", "Turn AutoPlay on, at the bottom left of the match. Without it your units don't get placed.")
@@ -4886,9 +5154,12 @@ class App(tk.Tk):
         self.pause(0.8)
 
     def wait_reset(self, tabs, buffer):
-        """Nothing left to run. Wait for the reset using the game's own timer, and notice the reset on screen."""
-        self.set_state("wait")
+        """Nothing left to run. Wait for the reset using the game's own timer, and notice the reset on screen.
+        Returns True after a reset, False when there is something else to do."""
         left0 = self.timer_left()
+        if self.set["chamber"] and left0 and left0 > 240 and self._chamber_no < 2:
+            return self.wait_in_chamber(buffer)
+        self.set_state("wait")
         self.log("Nothing left to run - waiting for the reset"
                  + (f" ({int(left0) // 60:02d}:{int(left0) % 60:02d} on the game timer)." if left0 is not None else "."))
         base_unc = sum(1 for t in tabs if not t.cleared)
@@ -4914,7 +5185,7 @@ class App(tk.Tk):
                         if unc > base_unc or jumped or late:
                             self.log("Reset detected - starting again.")
                             self.pause(max(1.0, buffer))
-                            return
+                            return True
                     last_read = left
                     # keeps the session alive (Roblox disconnects after 20 idle minutes) and refreshes the list
                     if time.time() - last_touch > 240:
@@ -4922,9 +5193,42 @@ class App(tk.Tk):
                         self.half_hourly(title, fr)
                 else:
                     self.wait_challenge()
+            if self.wrap_up():
+                return False
             if self.timer_left() is None and self.clock_left() <= 0 and time.time() - last_scan > 3:
                 last_scan = 0  # no game timer: keep polling after the clock boundary
             self.pause(1)
+
+    def wait_in_chamber(self, buffer):
+        """Earn in the AFK Chamber until the next challenges are out."""
+        self.log("Nothing left to run - waiting in the AFK Chamber")
+        self.set_state("chamber")
+        there = False
+        try:
+            there = self.go_afk(130)
+        except Gone:
+            raise
+        except Dropped:
+            pass
+        if not there:
+            self._chamber_no += 1
+            self.log("Couldn't get into the AFK Chamber" + (", waiting in the lobby from now on" if self._chamber_no > 1 else ""))
+            return False
+        self._chamber_no = 0
+        self.step("In the AFK Chamber until the next challenges")
+        seen, away = time.time(), 0
+        while (self.timer_left() or 0) > 1 and not self.wrap_up():
+            self.pause(2)
+            if time.time() - seen > 20:
+                seen = time.time()
+                away = 0 if self.vis.place(self.frame()) == "afk" else away + 1
+                if away > 1:
+                    self.log("Not in the AFK Chamber anymore")
+                    return False
+        if self.wrap_up():
+            return False
+        self.pause(max(1.0, buffer))
+        return True
 
     # ------------------------------------------------------------------- side farm
     def job(self):
@@ -4946,6 +5250,7 @@ class App(tk.Tk):
             gold = sum(r["items"].get("Gold", 0) for r in self.history.total(1).values())
             if gold >= goal:
                 self.set["goal_day"] = today
+                self._goal_hit = True
                 self.ui(self.save_settings)
                 self.log(f"Daily goal reached: {gold:,} gold")
                 self.discord.send("Daily goal reached", f"**{gold:,}** gold today. Your goal was {goal:,}.", Discord.GREEN)
@@ -4994,7 +5299,7 @@ class App(tk.Tk):
         spots = self.vis.chapter_spots(m, info["chapters"])
         for ch in range(info["chapters"]):
             left = self.timer_left()
-            if left is not None and left < 50:
+            if left is not None and left < 50 and not self.only_scan:
                 raise Late()
             self.set_screen(f"Looking at stage {min(total, n + ch + 1)} of {total}")
             card = pay = None
@@ -5071,9 +5376,13 @@ class App(tk.Tk):
                 self.scout()
             elif not self.stages.rows:
                 return None
-        for o in self.ranking(self.aim):
+        ranks = [o for o in self.ranking(self.aim) if (o["job"]["farm_mode"], o["job"]["farm_map"], o["job"]["farm_ch"]) not in self._blocked]
+        new = [o for o in ranks[:3] if not o["real"] and o["rate"] > .7 * ranks[0]["rate"]]
+        if new and any(o["real"] for o in ranks[:3]):
+            self.log("Trying another of the best stages for real, to be sure")
+        for o in new[:1] or ranks[:1]:
             j = o["job"]
-            if (j["farm_mode"], j["farm_map"], j["farm_ch"]) not in self._blocked:
+            if j:
                 if j != self._best:
                     self._best = j
                     self.log(f"Best for {self.aim}: {self.farm_name(q=j)}, about {round(o['rate'], -2):,.0f} an hour")
@@ -5100,6 +5409,42 @@ class App(tk.Tk):
         q = q or self.set
         t = f"{STAGES[q['farm_mode']]['maps'][q['farm_map']]}, chapter {q['farm_ch'] + 1}"
         return t if short else f"{q['farm_mode']}: {t}, {DIFFS[q['farm_diff']]} {q['farm_meter']}%"
+
+    def farm_key(self):
+        q = self.set
+        slots = [{k: q[k] for k in SLOT} if i == q["farm_slot"] else v for i, v in enumerate(q["farm_slots"])]
+        return json.dumps([q["farm_on"], q["farm_aim"]] + ([slots, q["farm_every"]] if q["farm_aim"] == "mine" else []))
+
+    def farm_sync(self):
+        """Take over what the player chose for the side farm since the last look."""
+        now = self.farm_key()
+        if now != self._farm_now:
+            if self._farm_now is not None:
+                self.log("Side farm: using your new choice")
+            self._farm_now, q = now, self.set
+            slots = [{k: q[k] for k in SLOT} if i == q["farm_slot"] else v for i, v in enumerate(q["farm_slots"])]
+            self.slots = [dict(v) for v in slots if v]
+            self.farm_i, self.farm_used, self.aim, self._auto, self._best, self._farm_broken = 0, 0.0, q["farm_aim"], None, None, False
+
+    def farm_changed(self):
+        """Was the side farm changed while it runs? On the PC it waits a moment, because people click through a few things."""
+        return self._farm_now is not None and time.time() - getattr(self, "_farm_touch", 0) > 12 and self.farm_key() != self._farm_now
+
+    def plan_stop(self):
+        """Work out when to stop, from the setting."""
+        k, now = self.set["stop_by"], datetime.datetime.now()
+        self._stop_at = None
+        if k[0] == "h":
+            self._stop_at = time.time() + int(k[1:]) * 3600
+        elif k[0] == "t":
+            at = now.replace(hour=int(k[1:]), minute=0, second=0, microsecond=0)
+            self._stop_at = (at if at > now else at + datetime.timedelta(days=1)).timestamp()
+
+    def end_due(self):
+        return self._goal_hit if self.set["stop_by"] == "goal" else bool(self._stop_at and time.time() >= self._stop_at)
+
+    def wrap_up(self):
+        return self.end_due() or self.farm_changed()
 
     def reset_due(self):
         left = self.timer_left()
@@ -5382,7 +5727,7 @@ class App(tk.Tk):
                         raise FarmError("lost 4 times in a row. Pick an easier stage, difficulty or meter")
                     self.press_choose_stage(pos)
                     left = self.timer_left()
-                    if left is not None and left < 45:
+                    if left is not None and left < 45 or self.wrap_up():
                         break
                     if self.turn_over(t0):
                         switch = True
@@ -5415,8 +5760,10 @@ class App(tk.Tk):
                         start()
                         began, checked = time.time(), False
                 switch = switch or (not self.reset_due() and self.turn_over(t0))
-                if self.reset_due() or switch:
-                    self.log("Side farm: " + ("next stage's turn, finishing up" if switch else "new half-hourly challenges are out, finishing up"))
+                done = not self.reset_due() and self.wrap_up()
+                if self.reset_due() or switch or done:
+                    self.log("Side farm: " + ("finishing up to stop" if self.end_due() else "you changed it, finishing up" if done else "next stage's turn, finishing up" if switch else
+                                              "new half-hourly challenges are out, finishing up"))
                     self.match_over_soon(min(150, self.timeout))
                     if not self.button(self.frame(), "choose", every=0):
                         last = None if ended else self.read_session()
@@ -5458,11 +5805,13 @@ class App(tk.Tk):
             self.step(f"Side farm finished: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
             self.discord.send("Side farm finished", f"{self.farm_name(q=job)}\nWon **{tally.wins}**"
                               + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(spent)}\n"
-                              + (f"Next: {self.farm_name(q=self.job())}" if switch else "It kept losing, so it goes on with something easier." if eased else
+                              + ("Stopping now." if self.end_due() else "Using your new side farm choice." if self.farm_changed() else f"Next: {self.farm_name(q=self.job())}" if switch else "It kept losing, so it goes on with something easier." if eased else
                                  "Going back to the half-hourly challenges."), Discord.GREEN, tally.fields())
         return not getattr(self, "_farm_broken", False)
 
-    FIXES = {"Choose Stage": "Press Choose Stage in the game yourself, then press START again.",
+    FIXES = {"keeps closing": "Restart your PC or update Roblox, then press START again.", "lock screen": "Unlock your PC, then press START again.",
+             "back into the game": "Open Roblox and join Anime Incursion yourself, then press START again.",
+             "Choose Stage": "Press Choose Stage in the game yourself, then press START again.",
              "chapter tabs": "Open Challenge Stages, click Half-Hourly, make sure nothing covers the game, then press START again."}
 
     def macro(self, timeout, buffer):
@@ -5471,6 +5820,9 @@ class App(tk.Tk):
         self._trouble = None
         self._farm_broken = False
         self._rejoins, self._box = [], 0
+        self._had, self._why, self._goal_hit, self._chamber_no, self._extra_wait, self._extra_tries, enough = False, None, False, 0, {}, {}, False
+        self.plan_stop()
+        self._farm_now = None
         play = list(self.set["play"])
         self.slots = [dict(v) for v in self.set["farm_slots"] if v] or [{k: self.set[k] for k in SLOT}]
         self.farm_i, self.farm_used = 0, 0.0
@@ -5480,63 +5832,86 @@ class App(tk.Tk):
         self.easy_on_pc()
         self._moved_at, self._ours, self.pics = 0.0, time.time() + 1.5, []
         threading.Thread(target=self.watch_mouse, daemon=True).start()
-        self.discord.send("Macro started", "You get a message here when the half-hourly challenges are done.")
+        if not self.only_scan:
+            self.discord.send("Macro started", "You get a message here when the half-hourly challenges are done.")
         try:
             rect = self.need_rect()
             self.log(f"Roblox found ({rect[3]}×{rect[4]}). Running.")
             self._maps_seen = False
             focus_window(rect[0])
             self.pause(1.5)
+            if self.only_scan:
+                self.scan_only()
+                return
             self.step("The macro is running", loud=True)
             attempts = {}
             misreads = 0
+            busy = None
             while True:
-                fr, title = self.wait_challenge()
-                tabs = self.vis.tabs(fr, title)
-                if len(tabs) < 3:  # Daily / Weekly is selected: they have a single chapter
-                    misreads += 1
-                    self.log("Selecting the Half-Hourly Challenge.")
-                    self.half_hourly(title, fr)
-                    if misreads >= 6:
-                        raise RuntimeError("Can't read the chapter tabs on this screen.")
-                    self.pause(1.0)
-                    continue
-                misreads = 0
-                self.set_stars(tabs)
-                left = self.timer_left()
-                if left is None or left < 90 or time.time() - getattr(self, "_timed", 0) > 420:  # we count along in between
-                    self._timed = time.time()
-                    self.set_timer(self.vis.read_timer(fr, title))
-                todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3 and play[i % NUM_STAGES]]
-                if not todo:
-                    self.set_finished(tabs)
+                try:
+                    fr, title = self.wait_challenge()
+                    tabs = self.vis.tabs(fr, title)
+                    if len(tabs) < 3:  # Daily / Weekly is selected: they have a single chapter
+                        misreads += 1
+                        self.log("Selecting the Half-Hourly Challenge.")
+                        self.half_hourly(title, fr)
+                        if misreads >= 6:
+                            raise RuntimeError("Can't read the chapter tabs on this screen.")
+                        self.pause(1.0)
+                        continue
+                    misreads = 0
+                    self.set_stars(tabs)
                     left = self.timer_left()
-                    if left is None:
-                        left = self.clock_left()
-                        self.set_timer(left)
-                    if self.set["farm_on"] and left > (150 if self.aim == "mine" or self.stages.rows else 210) and not self._farm_broken:
-                        self.side_farm()
-                        if self.reset_due():
-                            self.pause(max(1.0, buffer))
+                    if left is None or left < 90 or time.time() - getattr(self, "_timed", 0) > 420:  # we count along in between
+                        self._timed = time.time()
+                        self.set_timer(self.vis.read_timer(fr, title))
+                    todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3 and play[i % NUM_STAGES]]
+                    if not todo:
+                        self.set_finished(tabs)
+                        if self.extras(fr):
+                            continue
+                        self.farm_sync()
+                        left = self.timer_left()
+                        if left is None:
+                            left = self.clock_left()
+                            self.set_timer(left)
+                        if self.set["farm_on"] and left > (150 if self.aim == "mine" or self.stages.rows else 210) and not self._farm_broken:
+                            self.side_farm()
+                            if self.reset_due():
+                                self.pause(max(1.0, buffer))
+                                attempts.clear()
+                                self.tally = Tally()
+                            continue
+                        if self.wait_reset(tabs, buffer):
                             attempts.clear()
                             self.tally = Tally()
                         continue
-                    self.wait_reset(tabs, buffer)
-                    attempts.clear()
-                    self.tally = Tally()
-                    continue
-                i = todo[0]
-                attempts[i] = attempts.get(i, 0) + 1
-                self._dropped = False
-                self.play(i, tabs[i])
-                if self._dropped:
-                    attempts[i] -= 1
-                self.wait_challenge()
-                self.pause(1.0)
+                    i = todo[0]
+                    attempts[i] = attempts.get(i, 0) + 1
+                    self._dropped = False
+                    busy = i
+                    self.play(i, tabs[i])
+                    busy = None
+                    if self._dropped:
+                        attempts[i] -= 1
+                    self.wait_challenge()
+                    self.pause(1.0)
+                except Gone:
+                    if busy is not None:
+                        attempts[busy] -= 1  # not a fair try
+                        busy = None
+                    self.reopen()
         except Stopped:
+            self.scan_note = "You stopped it. Press the button to look again." if self.only_scan else ""
             self.log("Macro stopped.")
-            self.step("The macro stopped")
-            self.discord.send("Macro stopped", "You stopped it.", Discord.GOLD)
+            self.step(self._why or "The macro stopped", loud=bool(self._why))
+            self.discord.send("Macro stopped", self._why or "You stopped it.", Discord.GOLD)
+        except Enough:
+            why = "Your gold goal is reached" if self.set["stop_by"] == "goal" else "The time you picked is up"
+            self.log(why + ". Stopping by itself")
+            self.step(why + ". Stopping", loud=True)
+            self.discord.send("Stopped by itself", why + ". " + {"afk": "Your account goes to the AFK Chamber.", "close": "Roblox gets closed.", "stop": "Roblox stays open."}[self.set["stop_then"]], Discord.GREEN)
+            enough = True
         except pyautogui.FailSafeException:
             self.trouble("Stopped because the mouse touched a screen corner",
                          "Press START again, and leave the mouse alone while it runs.", True)
@@ -5547,12 +5922,17 @@ class App(tk.Tk):
                 if key in msg:
                     fix = text
             self.trouble(msg, fix, True)
+            self.scan_note = f"{msg}. {fix}" if self.only_scan else ""
         finally:
             self.awake(False)
+            self.extra = None
             t = self.tally
             if t.wins or t.lost:  # stopped halfway through a set
                 self.count("", t.wins, t.lost, time.time() - t.t0, t.items)
             self.ui(self.finished)
+            if enough and self.set["stop_then"] != "stop":
+                self.ending = True
+                threading.Thread(target=self.end_session, args=(self.set["stop_then"] == "afk", True), daemon=True).start()
 
     @staticmethod
     def easy_on_pc():
@@ -5566,11 +5946,11 @@ class App(tk.Tk):
                 pass
 
     @staticmethod
-    def awake(on):
-        """Keep the PC and its screen from sleeping while the macro runs."""
+    def awake(on, screen=True):
+        """Keep the PC (and its screen) from sleeping."""
         if IS_WIN:
             try:
-                ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000003 if on else 0x80000000))
+                ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint((0x80000003 if screen else 0x80000001) if on else 0x80000000))
             except Exception:
                 pass
 
