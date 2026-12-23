@@ -39,11 +39,10 @@ from pynput import keyboard
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 
-VERSION = "2.9.1"
+VERSION = "3.0"
 # newest first; shown inside the app after an update
 CHANGES = [
-    ("2.9.1", ["This is the big 3.0, for testers first. Tell us in Discord what breaks and what you like.",
-             "Team brain: it reads your units, puts the fastest team on for every stage, and learns from every match.",
+    ("3.0", ["Team brain: it reads your units, puts the fastest team on for every stage, and learns from every match.",
              "Evolve: pick a unit. It farms what is missing, crafts it and evolves the unit. It asks you before it uses anything.",
              "Plan: you choose what START does. The half-hourly challenges, one evolution, gold, or everything.",
              "Build Lab: see the best team for any stage before you play it.",
@@ -125,7 +124,7 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
-    "2.9.1": "This is 3.0, for testers first. The biggest update ever.\n\n**Team brain** reads your units, puts the fastest team on for every stage and learns from every match. "
+    "3.0": "The biggest update ever.\n\n**Team brain** reads your units, puts the fastest team on for every stage and learns from every match. "
            "**Evolve** farms everything a unit needs, crafts it and evolves it for you. **Plan** lets you choose what START does: the challenges, one evolution, gold, or all of it. "
            "**Build Lab** shows the best team for any stage. **Traits** farms crystals and rolls them on your unit until the trait you want lands.\n\n"
            "It all lives in a new look: **living worlds** with seasons, day and night, their own sounds and the real weather in your area.",
@@ -460,6 +459,19 @@ if IS_MAC:
             out.append({"hwnd": int(w["kCGWindowNumber"]), "pid": int(w["kCGWindowOwnerPID"]), "x": int(b["X"]), "y": int(b["Y"]), "w": int(b["Width"]), "h": int(b["Height"])})
         return sorted(out, key=lambda c: -c["w"] * c["h"])
 
+    def mac_bare(title="Alex Macros"):
+        """Take the grey title bar off the app's own window. The app draws its own buttons."""
+        try:
+            import AppKit
+            for w in AppKit.NSApplication.sharedApplication().windows():
+                if str(w.title()) == title and w.styleMask() & 1:
+                    f = w.contentRectForFrameRect_(w.frame())
+                    w.setStyleMask_(w.styleMask() & ~1 | 4)  # no title, still able to go to the Dock
+                    w.setFrame_display_(f, True)
+                    w.setHasShadow_(True)
+        except Exception:
+            pass
+
     def _mac_inside(c):
         """The game without its title bar. In full screen there is none."""
         s = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
@@ -560,8 +572,6 @@ if IS_MAC:
 
 
 CAN_SEE_WINDOWS = IS_WIN or IS_MAC
-
-
 # ------------------------------------------------------------------ pictures it knows
 # Cut from real game screenshots and matched at any size, so no calibration is needed.
 TEMPLATES_B64 = {
@@ -5108,6 +5118,8 @@ class App(tk.Tk):
 
         if IS_MAC:  # listening to keys beside a window makes newer Macs close the program, so it looks at F8 itself
             self.after(100, self.look_f8)
+            self.after(60, mac_bare)
+            self.after(900, mac_bare)
             self.after(1500, self.ask_rights)
         else:
             keyboard.Listener(on_press=self.on_key, daemon=True).start()
