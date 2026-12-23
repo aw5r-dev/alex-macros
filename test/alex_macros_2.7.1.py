@@ -35,10 +35,10 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.7"
+VERSION = "2.7.1"
 # newest first; shown inside the app after an update
 CHANGES = [
-    ("2.7", ["Phone setup is much easier: press Open phone control on our Discord, copy the link, and the app connects by itself.",
+    ("2.7.1", ["Phone setup is much easier: press Open phone control on our Discord, copy the link, and the app connects by itself.",
              "You link once and it stays that way, also after End session.",
              "Open with my PC: the app starts asleep with Windows, so your phone always reaches it. Alerts, then Phone."]),
     ("2.6.1", ["Side farm for an item: pick Trait Crystals, Ramen and more. It finds the best stage and knows the daily limit.",
@@ -107,7 +107,7 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
-    "2.7": "**Phone control is now easy to set up.** Go to the phone-control channel here, press **Open phone control** and copy the link. The app connects by itself, and it stays linked for good.",
+    "2.7.1": "**Phone control is now easy to set up.** Go to the phone-control channel here, press **Open phone control** and copy the link. The app connects by itself, and it stays linked for good.",
     "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
            "It also collects your **free login rewards** and never spends anything.",
     "2.5": "**Daily and Weekly Challenges** play by themselves now, and the weekly alone pays 10,000 gems. If Roblox crashes, the app opens it again. "
@@ -4582,6 +4582,8 @@ class App(tk.Tk):
 
     def grab_game(self):
         """Picture of the game. If the Roblox window comes out black, switch to the whole screen."""
+        if getattr(self, "_force_screen", False) and time.time() - self._force_screen > 60:
+            self._force_screen, self._black = False, time.time() - 6  # is the window picture fine again?
         rect = self.need_rect()
         _, x, y, w, h = rect
         own = getattr(self, "_own", None)
@@ -4595,8 +4597,13 @@ class App(tk.Tk):
         else:
             self._cover = None
         fr = self.shot(x, y, w, h)
-        if rect[0] is not None and float(fr.gray.mean()) < 3.0:
-            self._force_screen = True
+        dark, self._black = rect[0] is not None and float(fr.gray.mean()) < 3.0, getattr(self, "_black", None)
+        if not dark:
+            self._black = None if rect[0] is not None else self._black
+        elif not self._black:
+            self._black = time.time()  # the game fades to black while it loads: that passes
+        if dark and time.time() - self._black > 8:
+            self._force_screen = time.time()
             self.log("The Roblox window picture was black - using the whole screen instead.")
             _, x, y, w, h = self.screen_rect()
             fr = self.shot(x, y, w, h)
@@ -4677,7 +4684,7 @@ class App(tk.Tk):
         self.worker.start()
 
     def finished(self):
-        self.mode, self.current, self.phase = "idle", None, ""
+        self.mode, self.current, self.phase, self._force_screen = "idle", None, "", False
         self.grow()
         self.deiconify()
         self.lift()
