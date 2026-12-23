@@ -35,9 +35,21 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.4"
+VERSION = "2.6.1"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.6.1", ["Side farm for an item: pick Trait Crystals, Ramen and more. It finds the best stage and knows the daily limit.",
+             "Collects your free login rewards. It never spends anything.",
+             "START works in the middle of a match too."]),
+    ("2.5", ["Plays the Daily and Weekly Challenge too. The weekly pays 10,000 gems.",
+             "Opens Roblox again by itself when it crashes.",
+             "End session can put the app to sleep, so your phone can start it again the next day.",
+             "Stop by itself: at a time, after some hours, or at your gold goal.",
+             "Side farm changes start after the match. No more STOP and START.",
+             "New page in Settings: More."]),
+    ("2.4.1", ["New button on Most gold and Most gems: it checks every stage on your account and shows your best ones right away.",
+             "The side farm then plays the top 3 for real and stays with the one that paid the most.",
+             "End session finds the game more reliably."]),
     ("2.4", ["End session button on your phone: it stops the macro, closes Roblox and the app, and removes your phone channel.",
              "Or let it leave your account in the AFK Chamber, so it keeps earning while the app is closed."]),
     ("2.3", ["Your phone now shows every step with a picture: Roblox opening, joining, each challenge, the side farm, and any problem.",
@@ -83,8 +95,21 @@ DIFFS = ["Easy", "Hard", "Nightmare"]
 METERS = list(range(75, 251, 25))
 SLOT = ("farm_mode", "farm_map", "farm_ch", "farm_diff", "farm_meter")  # what one farm stage is made of
 EVERY = [15, 30, 45, 60, 90, 120, 180]  # minutes per stage when several take turns
+STOPS = {"off": "Off", "h2": "After 2 hours", "h4": "After 4 hours", "h6": "After 6 hours", "h8": "After 8 hours", "h12": "After 12 hours",
+         "t0": "At midnight", "t2": "At 2 AM", "t4": "At 4 AM", "t6": "At 6 AM", "t8": "At 8 AM", "goal": "At my gold goal"}
+ITEMS = ['Trait Crystals', 'White Star', 'Ramen', 'Meat', 'Soul Reaper Badge', 'Icha Icha Paradise', 'Straw Hat', 'Arrancar Symbol', 'Leaf Village Headband', 'Pirate Flag', 'Soul Reaper Symbol', 'Eyepatch', 'Stat Cubes', 'Stat Locks', 'Perfect Cubes', 'Spirit Quartz', 'Sub-Trait Crystals', 'Dimple']
+STARS = ['Red Star', 'Orange Star', 'Yellow Star', 'Green Star', 'Cyan Star', 'Purple Star', 'Rainbow Star']
+DAILY = {"Trait Crystals": 15, "White Star": 50}  # the most the stages give in one day
+THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
+EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
+           "It also collects your **free login rewards** and never spends anything.",
+    "2.5": "**Daily and Weekly Challenges** play by themselves now, and the weekly alone pays 10,000 gems. If Roblox crashes, the app opens it again. "
+           "**End session** can put the app to sleep, so you can start it again from your phone without a new link. You can also let it stop by itself at a time or at your gold goal.",
+    "2.4.1": "Not sure what to farm? Open **Side farm**, pick **Most gold** or **Most gems** and press **Find my best stage**. "
+             "It checks every map and chapter on your own account and shows your best ones in a few minutes.",
     "2.4": "New on your phone: **End session**. It stops the macro and asks what to do with your account: close Roblox, or **leave you in the AFK Chamber** to keep earning. "
            "Then it closes the app and removes your phone channel. New here? Type **/phone** to link your phone.",
     "2.3": "Your phone now shows **every step with a picture**, from Roblox opening to each challenge won, and it pings you when something needs you. "
@@ -216,6 +241,10 @@ def game_key(name, seconds=.12):
         time.sleep(seconds)
     finally:
         send(True)
+
+
+def open_link(link):
+    os.startfile(link)
 
 
 def close_roblox():
@@ -554,6 +583,48 @@ class Vision:
             return None
         return t
 
+    @staticmethod
+    def is_green(fr, x, y):
+        """Is the button around this word green (ready) and not grey?"""
+        h = max(6, int(.013 * fr.h))
+        a = fr.rgb[max(0, int(y - fr.oy - h)):int(y - fr.oy + h), max(0, int(x - fr.ox - .03 * fr.w)):int(x - fr.ox + .03 * fr.w)].astype(np.int16)
+        return bool(a.size) and float(((a[..., 1] > 110) & (a[..., 1] - a[..., 0] > 60) & (a[..., 1] - a[..., 2] > 50)).mean()) > .25
+
+    def card(self, fr, kind):
+        """The Daily or Weekly card on the Challenge screen: (x, y, is its reward still there) or None. Unsure about the reward: None as the third."""
+        self.words(fr)
+        spot = {}
+        for t, a, b, y in fr._boxes:
+            for k in ("daily", "weekly"):
+                if self.near_word(t, k + "challenge", .86):
+                    spot[k] = (a, (a + b) / 2, y)
+        if len(spot) < 2 or abs(spot["daily"][2] - spot["weekly"][2]) > .03 * fr.h:
+            return None
+        p = spot["weekly"][0] - spot["daily"][0]  # from one card to the next
+        if p < 60:
+            return None
+        a, x, y = spot[kind]
+        said = None
+        for t, l, r, v in fr._boxes:
+            m = re.fullmatch(r"[a-z]{5,8}([0o1il])[1il]?1", t)
+            if m and a + .3 * p < (l + r) / 2 < a + .97 * p and .05 * p < v - y < .3 * p:
+                said = m[1] not in "0o"
+        c = fr.rgb[max(0, int(y - fr.oy + .07 * p)):int(y - fr.oy + .24 * p), max(0, int(a - fr.ox + .52 * p)):int(a - fr.ox + .93 * p)].astype(np.int16)
+        if not c.size:
+            return None
+        r, g, b = c[..., 0], c[..., 1], c[..., 2]
+        green = int(((g > 175) & (r < 185) & (b < 185) & (g - r > 55) & (g - b > 45)).sum())
+        red = int(((r > 190) & (g < 165) & (b < 165) & (r - g > 60) & (r - b > 55)).sum())
+        need = .0009 * p * p
+        look = True if green > need and green > 3 * red else False if red > need and red > 3 * green else None
+        return x, y, look if said is None or look is None or said == look else None
+
+    def card_open(self, fr, kind):
+        """Is this the page of the Daily or Weekly Challenge? Its big title starts with that word."""
+        ws = self.words(fr)
+        chap = [y for t, x, y in ws if self.near_word(t, "chapters", .85)]
+        return bool(chap) and any(t.startswith(kind) and "challenge" not in t and len(t) > len(kind) + 3 and y > chap[0] for t, x, y in ws)
+
     def party(self, fr, fast=True):
         """The Party screen shown after Create Room in the lobby: returns its Start button or None.
         'Leave Party' must be there too, so the green in-match 'Stage' button is never mistaken for Start."""
@@ -883,6 +954,57 @@ class Vision:
                 if top < .7:
                     return None
                 out[name] = max(n for n in like if like[n] > top - .05 and (like[n] == top or str(n).endswith(str(max(like, key=like.get)))))
+        return out
+
+    def stage_items(self, fr, panel):
+        """The other rewards of a stage: {name: [average amount, chance 0-1, got today, most per day (0: no limit)]}."""
+        left, _, ym, v = panel
+        s, out = .582 * v, {}
+        if "items" not in self._pay:
+            a = np.array(Image.open(io.BytesIO(base64.b64decode(ASSETS["items"]))).convert("RGB"))
+            self._pay["items"] = [(n, a[4:-2, 61 * i:61 * i + 61]) for i, n in enumerate(ITEMS + STARS)]
+        for i in range(6):
+            x, y = left - fr.ox + i * .623 * v, ym - fr.oy + .628 * v
+            p = fr.rgb[max(0, int(y + .14 * s)):int(y + .86 * s), max(0, int(x - .02 * s)):int(x + s)]
+            if min(p.shape[:2]) < 12 or p.shape[1] < .7 * s:
+                break
+            k = 80 / s
+            p = cv2.resize(p, None, fx=k, fy=k, interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_CUBIC)
+            best = (0.0, None)
+            for n, t in self._pay["items"]:
+                for z in (.94, 1, 1.06):
+                    q = t if z == 1 else cv2.resize(t, None, fx=z, fy=z)
+                    if q.shape[0] <= p.shape[0] and q.shape[1] <= p.shape[1]:
+                        best = max(best, (float(cv2.matchTemplate(p, q, cv2.TM_CCOEFF_NORMED).max()), n))
+            if best[0] < .8 or best[1] in STARS:
+                continue
+            c = lambda a, b, w: self._line(fr.rgb[max(0, int(y + a * s)):int(y + b * s) + 1, max(0, int(x - .03 * s)):int(x + w * s)])[0].replace(" ", "")  # noqa: E731,B023
+            lo = hi = day = most = 0
+            chance = 1.0
+            for a, b, w in ((-.06, .16, .56), (-.05, .145, .62), (-.07, .18, .5)):
+                m = re.search(r"(\d+)(?:[-~–—](\d+))?[xX×]", c(a, b, w))
+                if m:
+                    lo, hi = int(m[1]), int(m[2] or m[1])
+                    break
+            said = Counter()
+            for a, b, w in ((.78, 1.0, 1.02), (.8, .98, 1.02), (.76, 1.02, 1.05), (.79, 1.0, .98), (.74, 1.0, 1.02)):
+                t = c(a, b, w).replace("O", "0").replace("o/", "0/").replace("l", "1").replace("I", "1")
+                m, q = re.search(r"(?<!\d)(\d{1,3})/(\d{2,3})", t), re.search(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)%", t)
+                if m and int(m[1]) <= int(m[2]):
+                    said["d", int(m[1]), int(m[2])] += 1
+                elif q and 0 < float(q[1]) <= 100:
+                    said["p", float(q[1]), 0] += 1
+            if said:
+                kind, one, two = max(said, key=lambda k: (said[k], len(str(k))))
+                if kind == "d":
+                    day, most = one, two
+                else:
+                    chance = one / 100
+            if not lo or hi < lo or hi > 500:
+                lo = hi = 1
+            if not most and chance >= 1 and best[1] in DAILY:  # the small print wasn't readable
+                most = DAILY[best[1]]
+            out[best[1]] = [(lo + hi) / 2, chance, day, most]
         return out
 
     _pay = {}
@@ -1532,6 +1654,7 @@ ASSETS = {
     'pay_gem': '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',
     'pay_gold': 'iVBORw0KGgoAAAANSUhEUgAAADgAAAAkCAIAAABT8G6pAAAPmUlEQVR42kWYW5Nd11WFx5xzrbX3PpfuVkvWzbIsRyaxndjgUOSBgiooeKAo/myq+AE8QIAANqnYkuNLEll3tbrP6XPOvq215pw8KEX+wfcwvlFzDvq7H+LqUQokpY4xoWmQkoQYGOzu7s7MMQQQmZpbJRIJHkibiJRCCjGKiEgQgZMDMQm4zvVQdCCxkEg1ADFICCEyC8BqmKb68uXrtmmbZgnIOJU5F6YG5VjLorpWPVTfVEww8sphuYZyWR/zimOZS62wrAnOhFq9aRIJjXkytyghRgkhCFkTiVFBRIFDk0TYvbJY24paP+cRsZ6cxG6RnILiOGeptTKhVt1eXp6/Osw5Xj1t972dbTYhynp13K26PFfXmcgjd+ujtwrkYvs8T94166BKIC86DQPcwExBWDgQUyADwdxAxuQkxoFYlKAMj4KYvEmIqYbAgDqMyI6PFyEugQoqamXKOabETVck73YX3z9+VUr4yU9WP/3zD27dun1xvn/w4Hf/899Pv/vtOZNdPV1BKXDXNm0/DxXD0cnaV9201+DuZqgVcA4iIgJQLu5uDg1CQRxkEhCiiTiLCTwGaZOkxmOaRVSEQxCRGEMSCuKSmi415MjzXC939eLi7MXLl+bpxx8e/fQvrt24sSDZtZ2u1u3p6Y1373bf/Ob1w4fb777tTX19UiejseRZd21HqxRCt6R//DMi8tWKWZsgDTPczKwAxuLCJqIhekxoEsUIFgTQUbNohGMCh8pSYmNty6kJTWpibIN0pjKN1h/mcZhfnm3B8c695Z99eufOuyvIHnSQ5Hme3QOsZVqNvfz+96+++OL8m9/mZy/KbmchSbcyI9c5ia3onz4NjrpciucmSEsENwVUAprIThmUm+Sp8RQRIkJEJDpO60YkJIrRQ1O7hXUra1qLEURSc9xt4/a1jAcB4a236aMfr+7evxUk99O5hBqTORVmOMgUZkSIWukw0ONn9Osv+//91eH584NBScAeIp/Kn9wSdwuBmRqCOPBGdgIAB4wZIXAQiIAFIXAMHAOHgNhSt5TFOi1WbdN0zO08y3ajZ2fTZjuTyLvvvfXTn737yc+uXb2WVS+MxthAYaZVzc0M7gQDVZEqsYZgJ1feuvvu/fv3br912uR5vHhdxoOBYlCHKUo1WGZSEREmYWGCwwAhIsDh7KZwYwgTXIrFzE0bl6lZtMRpLjyNvr3o9wdfrI7/5MP13feOT05D0+ysbiRxWsg0Z2dZLJZe6mEY2hSJydzYVYRZSEIMKoskt09uf/T+D+7ean7+819/8WUuNgaAHVB305mZnASSiISIiAggN3YFJRIRJiewBPM4cUdptZTm+DDSYTeP4wTQ8ZXVpz955513r6xPSOLIYY5RAl0lV3eLbVR2Z5WlHC+PTBEkwSNUgAAkgUQKup/z+RPC8s5R85N7i8dflxBTADEIIFAEyBXqNquzQATE5G0TRMRMa/EYgkgwnVdHx8R1P9jZ691w0LaVO3ev37l7ev1md/V66pZmPoFIeMnEDIEpbAZmCsqhErs7BQ+oAdrCV/AlrIW6DS91+2p8NeUp2Hi4d7U5iXQ5jAHOZlCDAUQguJAS4MQO6hbLKD7nqWXENjI7wdrmeNqnzfa81O3V690HH9+8e+/4+s3VYikhzjEVAwAIN0SsauYeWBA7IMJnrSrMxIIq8A68gLUYWXd53u3K7lHZPasjM5ZtnW4u0/1b/MsHNZiTGVRhABhCIJARMeDAMOau5WUXQyhAEcac68XG67y/c+f0g09v3nu/O75WUten9mVMxBRMxXNgbtgJcNPKZEZECAQxbVTdPTBHiUsoY4YfxrrpD2fb/uJM9CyUQ+NtFAk+L49WP7p39F9fbAIANZDijedEzCSOYETELqSqparHpvaDnm94vbbbt+Xjj+7feGt97fqq7dS8cvEYJVSt2sOdSdgbWAQig6RlmI17LYXgTZSlyIIpocS6uexfn+ftuQ8HqnOHOWIis0Sgms0mWeTbN0+6dhvcyRSqADO5KDFI4AI2uAUxDjaVun/tqyU++Gj9ySd37rwdr19FG3umYurugLMdpiKlacDBKDjBrA6wIJKQoxmxcSuJZcGeUKzMh7w/1N1l3p7bsJE6NvBEEDeDRzdVFVQth6unp2/f5eAOM6ASOIGSAGACuTOMqhadJly54h9/cvWTj2/feWd5fCzLLtv4iKiwJHJiDsxSa4EhWKLiMAGZ1ArPADQnDsum6ShFmPl+u7+8nPe72h8a11WjMRjNREPVAQAiMxPDtQnY13F11Pzwg9sBqOpwI3gksJPCFVRglcivvRU+/OD0kz+9/f799XJZ4SOTUhm7lJs0w6esRZWZ2ijRPXiuuZiISQhvwkROkk6AFcZim82hP5uHC8s9W+nIgiMQAoMSwMzJy+DFLLIqCKk97Gs4itdv3QwmWQlqFCDdoil5Qyiufnyy+Nu/eufTT27fvFHb9nUTXwTMAmJdsVdpp6qzO5wBR1F1Z7gwkcQlKFQlJuGmRXuEucNurPuzsT+zetHImNhDAAvIYRmlQJJI02Dh8STDdDyUy0sq06ou7pzv4GiDsioBxiVnZndXuN+83vzD39//m7/+8Hh5IHuWwj7wEKyyCums1fI8o/EgHCi6insQbuBRK1f10DTx6AQhoZ/mpxdl02MYNffufYq57ZwFapj2WFwhOQ5UvBa4SGi6XA5aqrSny9WVi23z7fe7X3z+2ecPNQBwB9zBVJwJ7Tz1V67d+PO//PHb99vIA3RRhpNyaPJc2RCFJOUQjkkUzlbJKzEic5LQxW7xpi99P5X96+HykIeD5G3wygQOaGJgBBQXosVRdNXaqwcKy+SM/XwgPuL26v7Qfvf9/hf/+fCXn88vLuEt/h9UObpEMpXU8p17i2aFzfB8va7L1aqRpbDWcdKpz7ZxzSkuNBuqEyhxE0IDTpAEbnyovrsczjf7/R6GNqILHhnCABMYcAXYnEjZUwNChc2FXbhwyPX0m2+nf//X7756OJ1vMFRoA09/BHX3rGbmevPtkx9/+k5cmDQSQnQP1C1Dk0IefHw5DvtpNM/JawjMbeqk7QDGnL2fbbfN2+1w6NnpKCYRQs1U3RkIQHCEigQEYQ5KOqkrtbI4ZVmebYbvvr/41ZffPPhqfvqE8sSS3IKPFcOEACe4O8CsqpUF773f3ru/aLvaLdbNcoXqPlefe9cdhWlxJS6u3iiXKypdIALY5+r9wbfbebOd94fA6JgCiMqMAoJKIOIAcrBDHADYLbJJE3gxzc3zV/r4xdlvvt189U3/7WPqZ4lRJKWcdchVg3XLP2YU4qTuqxP60Qd65eSwXCwjGs8RCpv6PL5Uex3CPnYVso7rU+QlhqFut+XiIu8uMQ2Uc6zeJSEINGtVECQKNDoHYoY4uILcwNlin2lS+f5F/vyL1w++Hi62VJ2bdaxt6g8+jxpCWJx0Vab9OAQQE5QcqNCKW9fj+/fbo/W4WgQUr4eJlFwPTHuWA/Ggc7Zd9uZWsEU9DBcvXubNRSp5wd4GCUw2z1adA2JkCBk8j7N4FWnVI6Pjti0W+5kfvRo/++LFg++m/USxC1du0H6k/c6yQWITzdw111I9myGAiBjiRMoN4eMfXXnvzu0mVC2vxAOBXFHnQ827GMbUMSgUxXxxHlYLnYdht401d5GDFn+DSOD4RhqzguKYHeSGWessXLsyrp6+nr593D/83bPnG/HYrY7JA01Fp5qrebXJVFmECWa5Vq0ZAc5wmJIWu3Ej3bx6axFueX5Z5AI8AFarWvEgKXBXD6PmEWjFDT7DZ0ERVHYWUyZCEDc1gEnAXN1n8yrBuFMLl6O+ejI+Pdv97tnm7BLNkVy7uZZuvRvn7X7IlUthtSqkIQmUtJRSi6qTvbHeAGN3Puzst1+PX7/X/+CH8eQ0ZjnovCfzJh418ZhqnCbVMjVJgAodyUZBFlR2YXcmIhE3MaVcvXBATN50sza7wc82/aNn/aPn835Cc8TX310MFbMhH8ZhMmAZhDVf1qkaG1uBVq1q1fFGwnu3wtArTJjSMObtZf/i5cX5+cZs6jpedl0TWmgsPepkgThEIhAjEgfd7+bdLponJzawsRlXROUmczeiPXhz0MWjV/qr32w+e7B9vqnpKKyvJ1lZljCbXuzHwzDNs5XMVqMbq5aqVmYvs2kFAAPcIfduxXGoZuTEztQP9dmzw6NH+7NX4zy60KJLV5p45Ep1HoVqTEpwRgRY9/u8P0RDBNiIuVU000yTNTUd99b97uX+f77a/vq7yxebqYSmOYphjRJwqKXPpZ/rMLsIA6Hfz/NYQwgcTK2WjJLhDiJUR1bIvVtx6Ks6FKrsTiCSaaRXz/Xxb8urp3k8eNu065Vw6KvtwFliIEtwsf2+9KMYBRc2MZWsgdNRX+O3T/effbV98Pv9i8upRopHIa5kJj3MdVLOnorylEkrgkS411zg1bw4VzBggdAIJ+egQAUCwRwwuAtKNXKKTYLHfV9r5uFQvn908Zuv+7/4GX/0YXt6fKyEYiEhwenNdKCcMoRYIKt+Ss9ejF8/6b95Mp31SgssTptZtISqtfSjceA2tdNsu10W5hgXxDRNQ64eg7vnP5x33TKFplaaazabnUzu36J9T9Uj3BnORAAcBGaIVehlr09elO+f5n3vKd2O7Q/cT5mCsJcy7oYy6bKE5dbDd+f0i6/6f314+cWzeedRVivuwsx1Zh+q9rMbkJpAxHmc51GtuLvXYsOg8+zqoBiNWvXGrVENZjCYcyUxef8WtkOsHtgrw4kIRE4GMeNazGIr65OuH+zBV+XBw8M4ytHRjeP1Oufx8nDocyy4dnbwX3519i+fjV9+P7/OqIvoaTEpT2WarfbFhwo1MIOJS6llUq2oGSVbnq1WqLN6qB7G7MOo42DTUKd5mstQbC6m8v5NbHtRY/ZCgAN4szvA4J4zSkEIulqlpvG+z48fXz748gnZ2IRlSsdPngz//h/P/+0/9l9+XV7vYJyKBA9uJKowz2AbZhihaWIKjanXrKhE4JK9ZNQCEDNHdYxz7cc6jZqnmrOWUlRrdVf3ALA73GBORA4HzJ0cBCJngbnn7I7QJBqHaXNZtJSf//P4+c3Hyw6vXujLp5oV0qFdNojHuQzjOLPMiSWwlxkcOEgbqXFFmaeSjQF2EVYVcxIOySCa52HQorA/VJK7AQI43BHcCEauf3gqABic3ACAEKNEdhDP2YchX1x4l3B9tdju8tnDPO7gFasFrY6okm12c7ZDXEdK7VzzNJUolhK6tHBth72WUso0l2JQEFlMDI7CAYharRbXCgX8DZvDHKYwhxr+D2KWwIGRzG6wAAAAAElFTkSuQmCC',
     'pop_x': 'iVBORw0KGgoAAAANSUhEUgAAAB0AAAAbCAAAAAClodvOAAAC5ElEQVR4XgXB22tcRRwA4JnfzJyZc86enmx20xXRJCytTdotKrbxAhVfRO2DGtrQUqz4IH0Q+uKf4JPvgohChYi1VVQw9EWrJeClGIItDWJDY3rLpt003du5zcyZmX4fPrNhK5nToImX6qoErAjTiFMd016Ndo0YPHQukoqZKKdYSeE071cCp5Cj8vHO4rBHAqOIXz0wkq1f75QBHdZFfaZRUN/bvDHxPu2KSrL+10i1d3PiaGQd7y6sjgfblCS06r82LQOiriab7TU8NwsFsMWfq4GqgSLTY8vnTWATODDX/uPWoVnvriXZxatjOzoKBGEzT3/5Q4KEgVeOdV48Se1jkf343NQeF+TUKl7fd//z8UM5R9XjpjWJJIcLfwe76YAjIKUKm/uvfbcRaon3vvem31fQnl+faBpJcxBESrTruYXvS21UuSc2Jtqev9KYworjDBw2RVbZr3/80+NAsNI73eL8yHSlh/GAQa4QwZ54+e6na4Rgi7j57WyvVUsyXgwjKAqLURm2apd/H+bGEUiXLk8+AQaXzivBGWtkt2HrfBUpq7DloRllOKBDEfepwcgJeJD+P/UR017uDDmysTBOAuFsjsH61Bqslhsf9oCUfspg5OTkJYFS4TAAEOtYub4698IoYhS4zSvTs4M1zTGRHhBVImhfeektYIqp28wWuT4xt7IZlsxS0Fa4B9fi03Wd+mzpk2USuG707u7rW0wHGqTnp6vpqRbD3HW/OfNFX5Ax9dQH6L9SxgUQknfuHJ7FDvHhxV/LSxcSj5Teq2/rNeQQBHZ7Kz/lhRmxg586B/Nv7+EskOidnStewmg/vH3jjXZfp6H+Zen5Z/A/nx1GwFBy8N+VlqOUeXe+nkeU6JIFzcqu+1+dpV7mCGw1AWjBn3z2IR+gyBZjzUY/nlnuhzrWKqzVCklRPvq6rUqJGFLS3xIToeQDHwqHPRdAjDMeFyKyORJC7mCpsxlLNMFCW/8RZex5Es6rB4sAAAAASUVORK5CYII=',
+    'items': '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',
 }
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "AlexMacros"
@@ -1702,7 +1825,7 @@ class Phone:
     """Buttons on the player's phone. The Discord bot writes what was pressed into one message in a private channel;
     this reads that message every few seconds, does it, and writes back how things are going."""
     URL = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,22}/[\w-]{30,120}/messages/\d{15,22}$")
-    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|off)|end-(?:close|afk)):([0-9a-f]{8})`")
+    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|item|off)|(?:end|nap)-(?:close|afk)|stop_by-(?:off|goal|[ht]\d{1,2})|stop_then-(?:afk|close|stop)):([0-9a-f]{8})`")
 
     def __init__(self, app):
         self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
@@ -1718,7 +1841,10 @@ class Phone:
                                           {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"},
                                           {"type": 2, "style": 2, "label": "End session", "emoji": {"name": "\U0001f3c1"}, "custom_id": "phone:end"}]},
                {"type": 1, "components": [{"type": 3, "custom_id": "phone:farm", "placeholder": "Side farm", "options": [
-                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("off", "Off"))]}]}]
+                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("item", "The item I picked"), ("off", "Off"))]}]},
+               {"type": 1, "components": [{"type": 3, "custom_id": "phone:auto", "placeholder": "Stop by itself", "options": [
+                   {"label": "Stop by itself: " + n, "value": "stop_by-" + v} for v, n in STOPS.items()] + [
+                   {"label": "Then: " + n, "value": "stop_then-" + v} for v, n in THENS.items()]}]}]
 
     def note(self, text, loud=False, picture=None):
         try:
@@ -1795,15 +1921,16 @@ class Phone:
             for k, v in r["items"].items():
                 day[k] = day.get(k, 0) + v
         q = a.set
-        farm = "Off" if not q["farm_on"] else {"gold": "Most gold", "gems": "Most gems"}.get(q["farm_aim"]) or a.farm_name()
+        farm = "Off" if not q["farm_on"] else {"gold": "Most gold", "gems": "Most gems", "item": q["farm_item"]}.get(q["farm_aim"]) or a.farm_name()
         if busy and a.aim != "mine" and a._auto:
             farm += f"\n{a.farm_name(q=a._auto)}"
-        return {"title": "\u26ab The app is closed" if closed else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
+        return {"title": "\u26ab The app is closed" if closed else "\U0001f634 Asleep" if a.napping and not busy and not a.opening else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
                 "description": ("Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}") + ("\n\n" + "\n".join(self.steps) if self.steps else ""),
                 **({"image": {"url": "attachment://game.jpg"}} if self.pic else {}),
                 "color": Discord.GREEN if busy else Discord.GOLD,
                 "fields": [{"name": "Today", "value": f"{won} won\n{day.get('Gold', 0):,} gold\n{day.get('Gems', 0):,} gems", "inline": True},
-                           {"name": "Side farm", "value": farm, "inline": True}],
+                           {"name": "Side farm", "value": farm, "inline": True}]
+                + ([{"name": "Stops by itself", "value": f"{STOPS[q['stop_by']]}\nThen: {THENS[q['stop_then']]}", "inline": True}] if q["stop_by"] != "off" else []),
                 "footer": {"text": f"Alex Macros {VERSION}"}, "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
 
     def do(self, what):
@@ -1816,12 +1943,14 @@ class Phone:
             return ("Here is your game." if pic else "Couldn't take a picture right now."), pic
         if a.ending:
             return "It is ending your session. That can take a minute or two.", None
-        if what.startswith("end-"):
-            if what == "end-afk" and pc_locked():
+        if what.startswith("stop_"):
+            return self.auto(*what.split("-")), None
+        if what.startswith(("end-", "nap-")):
+            if what[4:] == "afk" and pc_locked():
                 return "Your PC is on the lock screen, so it can't walk to the AFK Chamber. Nothing was closed.", None
             a.ending = True
             a.log("Ending the session from your phone")
-            threading.Thread(target=a.end_session, args=(what == "end-afk",), daemon=True).start()
+            threading.Thread(target=a.end_session, args=(what[4:] == "afk", what[:3] == "nap"), daemon=True).start()
             return "Ending your session. The last steps show up here.", None
         if what in ("start", "stop"):
             if what == "stop" and a.opening:
@@ -1846,13 +1975,33 @@ class Phone:
             a.log(f"{'Started' if what == 'start' else 'Stopped'} from your phone")
             return ("Started." if what == "start" else "Stopped.") if a.running() == (what == "start") else "It is stopping.", None
         aim = what[5:]
-        a.set["farm_on"] = aim != "off"
+        a.set["farm_on"], a._farm_touch = aim != "off", 0
         if aim != "off":
             a.set["farm_aim"] = aim
         a.ui(a.save_settings)
         a.log("Side farm changed from your phone")
-        t = "Side farm is off." if aim == "off" else f"Side farm: {dict(mine='My pick', gold='Most gold', gems='Most gems')[aim]}."
-        return t + (" Press Stop and Start to use it now." if a.running() else ""), None
+        t = "Side farm is off." if aim == "off" else f"Side farm: {dict(mine='My pick', gold='Most gold', gems='Most gems', item=a.set['farm_item'])[aim]}."
+        return t + (" It switches after this match." if a.running() else ""), None
+
+    def auto(self, key, value):
+        """Stopping by itself, changed from the phone."""
+        a, q = self.app, self.app.set
+        if value == "goal" and not q["goal"]:
+            return "Set a daily gold goal first: open the app on your PC, then Stats."
+        if (STOPS if key == "stop_by" else THENS).get(value) is None:
+            return "That isn't possible in this version."
+        if value == "goal" and q["goal_day"] == datetime.date.today().isoformat():
+            return "You already reached today's gold goal, so there is nothing to wait for."
+        q[key] = value
+        if key == "stop_by":
+            a.plan_stop()
+        a.ui(a.save_settings)
+        a.log("Stopping by itself changed from your phone")
+        if q["stop_by"] == "off":
+            return "It doesn't stop by itself." + (f" When you turn that on, it does this: {THENS[q['stop_then']]}." if key == "stop_then" else "")
+        then = {"afk": "leaves you in the AFK Chamber", "close": "closes Roblox", "stop": "just stops"}[q["stop_then"]]
+        when = STOPS[q["stop_by"]].replace("At my", "when you reach your").replace("At", "at").replace("After", "after")
+        return f"The macro stops {when}, then {then}." + ("" if a.running() or q["stop_by"][0] != "h" else " The hours count from when you press Start.")
 
     def _work(self):
         slow = 0.0
@@ -2013,7 +2162,7 @@ class History:
         return out
 
 
-AIMS = ["mine", "gold", "gems"]  # what the side farm is after
+AIMS = ["mine", "gold", "gems", "item"]  # what the side farm is after
 
 
 def stage_name(mode, name, ch, diff, meter):
@@ -2027,6 +2176,28 @@ def easier(diff, meter):
     if diff > 0:
         return diff - 1, 150
     return (diff, 75) if meter > 75 else None
+
+
+def rank_items(rows, item, caps=None, hist=None):
+    """Best stage first for one item."""
+    caps, hist, out = caps or {}, hist or {}, []
+    slow = [r["best"] for r in rows if r["best"]]
+    for r in rows:
+        got = (r.get("items") or {}).get(item)
+        if not got or r["mode"] not in STAGES or r["map"] not in STAGES[r["mode"]]["maps"]:
+            continue
+        diff, meter = r["diff"], r["meter"]
+        if got[1] >= 1 and (got[3] or got[0] > 2):  # the meter doesn't add any of these, so don't make it harder
+            meter = 100
+        cap = caps.get(f"{r['mode']}|{r['map']}|{r['ch']}")
+        if cap and (cap[0], cap[1]) < (diff, meter):
+            diff, meter = cap[0], cap[1]
+        o = {"farm_mode": r["mode"], "farm_map": STAGES[r["mode"]]["maps"].index(r["map"]), "farm_ch": r["ch"], "farm_diff": diff, "farm_meter": meter}
+        secs = (r["best"] or (float(np.median(slow)) if slow else 90) * 1.5) * 1.2 + 16
+        h = hist.get(stage_name(r["mode"], r["map"], r["ch"], diff, meter))
+        real = h["items"].get(item, 0) * 3600 / h["secs"] if h and h["won"] >= 6 and h["secs"] >= 600 else None
+        out.append({"job": o, "rate": real or got[0] * got[1] * 3600 / secs, "real": real, "best": r["best"], "pay": got[0], "chance": got[1], "most": got[3]})
+    return sorted(out, key=lambda o: (-o["rate"], o["best"] or 999))
 
 
 def rank_stages(rows, aim, caps=None, hist=None):
@@ -2070,10 +2241,13 @@ class Stages:
 
     def __init__(self, path):
         self.path, self.when, self.rows, self.caps, self.seen, self.ver = path, 0, [], {}, [], 0
+        self.got, self.got_day = {}, ""  # items from stages since the last look, for the daily limits
         try:
             d = json.loads(path.read_text(encoding="utf-8"))
-            rows = [r for r in d["rows"] if set(r) == {"mode", "map", "ch", "diff", "meter", "gold", "gems", "best"} and r["diff"] in (0, 1, 2) and r["meter"] in METERS]
+            rows = [r for r in d["rows"] if set(r) - {"items"} == {"mode", "map", "ch", "diff", "meter", "gold", "gems", "best"} and r["diff"] in (0, 1, 2) and r["meter"] in METERS]
             self.when, self.rows, self.seen = float(d["when"]), rows, [str(v) for v in d["seen"]]
+            if isinstance(d.get("got"), dict):
+                self.got, self.got_day = {str(k): int(v) for k, v in d["got"].items()}, str(d.get("got_day", ""))
             self.caps = {str(k): (int(v[0]), int(v[1]), float(v[2])) for k, v in d["caps"].items() if int(v[1]) in METERS and int(v[0]) in (0, 1, 2)}
         except Exception:
             self.when, self.rows, self.caps = 0, [], {}
@@ -2083,10 +2257,19 @@ class Stages:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"when": self.when, "rows": self.rows, "caps": self.caps, "seen": self.seen}), encoding="utf-8")
+            tmp.write_text(json.dumps({"when": self.when, "rows": self.rows, "caps": self.caps, "seen": self.seen, "got": self.got, "got_day": self.got_day}), encoding="utf-8")
             os.replace(tmp, self.path)
         except Exception:
             pass
+
+    def earned(self, items):
+        day = str(datetime.datetime.now(datetime.timezone.utc).date())
+        if day != self.got_day:
+            self.got, self.got_day = {}, day
+        for k, v in items.items():
+            if v > 0:
+                self.got[k] = self.got.get(k, 0) + v
+        self.save()
 
     def fresh(self):
         """Is the last look recent, and did it cover every map the game has now?"""
@@ -2108,6 +2291,14 @@ def span_long(secs):
 
 class Dropped(Exception):
     """Roblox lost the connection."""
+
+
+class Gone(Dropped):
+    """The Roblox window is gone: it crashed or was closed."""
+
+
+class Enough(Exception):
+    """The time or goal the player picked for stopping is reached."""
 
 
 class Late(Exception):
@@ -2673,7 +2864,8 @@ class App(tk.Tk):
         self.set = {"timeout": 6, "buffer": 5, "speed": "Auto", "webhook": "", "user_id": "", "seen": "",
                     "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100,
                     "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "phone": "", "phone_uid": "", "phone_old": [], "rejoin": True, "play": [True] * NUM_STAGES,
-                    "look": "auto", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {}}
+                    "look": "auto", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {},
+                    "farm_item": "Trait Crystals", "gifts": True, "daily": True, "weekly": True, "reopen": True, "chamber": False, "stop_by": "off", "stop_then": "afk"}
         self.small, self.small_key, self.tab, self.btab, self.thumbs, self.look = None, None, 0, 0, {}, {}
         self.resp, self.pics, self._moved_at, self._ours = None, [], 0.0, 0.0
         self.history, self.period, self.slots, self.farm_i, self.farm_used = History(APP_DIR / "history.json"), 0, [], 0, 0.0
@@ -2683,7 +2875,9 @@ class App(tk.Tk):
         self.apply_look()
 
         self.discord = Discord(self.set, self.log)
-        self.opening = self.ending = False
+        self.opening = self.ending = self.napping = False
+        self.extra, self._goal_hit, self._stop_at, self._farm_now, self._why = None, False, None, None, None
+        self.only_scan, self.scan_note = False, ""
         self.phone = Phone(self)
 
         # what the window shows
@@ -3069,6 +3263,7 @@ class App(tk.Tk):
 
     def open_game(self, limit=420, again=200):
         """Open Roblox straight into the game, wait until it has loaded, then start the macro."""
+        self.napping = False
         self.opening, t0, tries, good, shown = True, time.time(), 0, 0, 0
         self.set_state("open")
         try:
@@ -3076,7 +3271,7 @@ class App(tk.Tk):
                 if tries == 0 or (tries < 2 and time.time() - t0 > again and not window_candidates()):  # nothing at all came up
                     tries += 1
                     try:
-                        os.startfile(GAME_LINK)
+                        open_link(GAME_LINK)
                     except Exception as e:  # noqa: BLE001
                         self.log(f"Roblox didn't open: {e}")
                         break
@@ -3096,6 +3291,7 @@ class App(tk.Tk):
                     self.ui(lambda: self.running() or self.toggle())
                     return
             if self.opening:
+                self.only_scan = False
                 self.trouble("Couldn't get into the game", "Press Show the game on your phone to see where it is stuck. Roblox may need an update or a sign-in on your PC.")
         finally:
             self.opening = False
@@ -3105,6 +3301,10 @@ class App(tk.Tk):
     def headline(self):
         left = self.timer_left()
         clock = None if left is None else f"{int(left) // 60}:{int(left) % 60:02d}"
+        if self.mode == "play" and getattr(self, "extra", None):
+            return self.extra.split()[0], self.phase or "On it"
+        if self.mode == "chamber":
+            return clock or "AFK Chamber", "waiting in the AFK Chamber"
         if self.mode == "play" and self.current is not None:
             return f"Challenge {self.current + 1}", self.phase or "On it"
         if self.mode == "farm":
@@ -3113,6 +3313,10 @@ class App(tk.Tk):
             return clock or "All done", "until new challenges" if clock else "waiting for new challenges"
         if self.mode == "search":
             return "Looking", "Open the Challenge screen in the game"
+        if self.mode == "scan":
+            return "Finding your best", self.phase or "Looking at every stage"
+        if self.napping and self.mode == "idle":
+            return "Asleep", "Press START, or Start on your phone"
         if self.mode == "afk":
             return "Ending", "Going to the AFK Chamber"
         if self.mode == "open":
@@ -3176,7 +3380,7 @@ class App(tk.Tk):
 
     def make_sheet(self):
         S, hot = self.S, self.hot
-        key = (self.page, hot, json.dumps(self.set), self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
+        key = (self.page, hot, json.dumps(self.set), self.scan_note, self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -3287,8 +3491,8 @@ class App(tk.Tk):
 
     def settings_page(self, im, d, H, button):
         S, q = self.S, self.set
-        for i, lab in enumerate(("Macro", "Looks", "Help")):
-            button(f"tab{i}", 180 + i * 72, 43, 180 + i * 72 + 68, 73, lab, self.tab == i)
+        for k, (i, lab) in enumerate(((0, "Macro"), (3, "More"), (1, "Looks"), (2, "Help"))):
+            button(f"tab{i}", 169 + k * 56.5, 43, 169 + k * 56.5 + 53.5, 73, lab, self.tab == i)
 
         def label(y, lab, note=""):
             self.text(d, 28, y, lab, 16, CREAM, anchor="lm", shadow=False)
@@ -3323,6 +3527,29 @@ class App(tk.Tk):
             switch("ease", 425, q["ease"])
             if self.note:
                 self.text(d, 28, 460, self.note, 13, GOLD, anchor="lm", shadow=False)
+        elif self.tab == 3:
+            label(108, "Big challenges", "Once a day and once a week")
+            button("daily", 214, 91, 300, 125, "Daily", q["daily"])
+            button("weekly", 306, 91, 392, 125, "Weekly", q["weekly"])
+            label(150, "Open Roblox again", "When it crashes or closes by itself")
+            switch("reopen", 158, q["reopen"])
+            label(192, "Free login rewards", "Presses Claim All for you. Never spends anything")
+            switch("gifts", 200, q["gifts"])
+            label(234, "Wait in the AFK Chamber", "Earns between sets when the side farm is off")
+            switch("chamber", 242, q["chamber"])
+            d.line([28 * S, 268 * S, 392 * S, 268 * S], fill=(*BTN, 255), width=max(1, int(S)))
+            label(290, "Stop by itself")
+            button("stop_by-", 170, 273, 202, 307, "–")
+            button("stop_by+", 360, 273, 392, 307, "+")
+            self.text(d, 281, 290, STOPS[q["stop_by"]], 15.5, GOLD, shadow=False)
+            label(336, "Then")
+            for i, (k, lab) in enumerate(THENS.items()):
+                button("then" + str(i), 74 + i * 107, 319, 74 + i * 107 + 104, 353, lab, q["stop_then"] == k)
+            tip = self.note or ("Set a daily gold goal first, on the Stats page." if q["stop_by"] == "goal" and not q["goal"] else
+                                "Off: it runs until you stop it." if q["stop_by"] == "off" else
+                                "The hours count from when you press START. It finishes the match first." if q["stop_by"][0] == "h" else "It finishes the match first.")
+            for i, ln in enumerate(self.wrap(tip + ("" if q["stop_then"] == "stop" or q["stop_by"] == "off" else " The app stays open in the background, so your phone can start it again."), 13, 364)[:3]):
+                self.text(d, 28, 384 + i * 18, ln, 13, SOFT, anchor="lm", shadow=False)
         elif self.tab == 1:
             for i, (k, lab) in enumerate(LOOKS):
                 x, on = 28 + i * 93, q["look"] == k
@@ -3536,8 +3763,10 @@ class App(tk.Tk):
         d.ellipse([(x - 11) * S, 48 * S, (x + 11) * S, 70 * S], fill=CREAM + (255,))
         self.text(d, 326, 59, "On" if on else "Off", 14, CREAM if on else SOFT, anchor="rm", shadow=False)
         H["farm_on"] = (300, 40, 396, 78)
-        for i, lab in enumerate(("My pick", "Most gold", "Most gems")):
-            button(f"farm_aim{i}", 28 + i * 122.7, 84, 28 + i * 122.7 + 118.6, 114, lab, AIMS[i] == q["farm_aim"])
+        for i, lab in enumerate(("My pick", "Most gold", "Most gems", "An item")):
+            button(f"farm_aim{i}", 28 + i * 92, 84, 28 + i * 92 + 88, 114, lab, AIMS[i] == q["farm_aim"])
+        if q["farm_aim"] == "item":
+            return self.farm_items(d, H, button)
         if q["farm_aim"] != "mine":
             return self.farm_best(d, H, button)
         used = [bool(v) or i == q["farm_slot"] for i, v in enumerate(q["farm_slots"])]
@@ -3589,7 +3818,7 @@ class App(tk.Tk):
         d.rounded_rectangle([28 * S, top * S, 392 * S, 462 * S], radius=14 * S, fill=(*BOX, 255))
         self.text(d, 44, top + 18, self.farm_name(), 13.5, GOLD if on else SOFT, anchor="lm", shadow=False)
         tip = ("It is off. Switch it on to farm between half-hourly sets." if not on else
-               "Press STOP and START to use a change you make now." if self.running() else
+               "A change you make now starts after this match." if self.running() else
                f"Stage {q['farm_slot'] + 1} of {sum(used)}, they take turns. It goes back when new challenges are out." if many else
                "Starts after the challenges and goes back when new ones are out. Press + to let more stages take turns.")
         for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:3]):
@@ -3620,29 +3849,73 @@ class App(tk.Tk):
             self.text(d, 382, y + 13, f"{round(o['rate'], -2 if o['rate'] > 999 else -1):,.0f}", 15, GOLD, "f_num", "rm", shadow=False)
             self.text(d, 382, y + 29, "measured" if o["real"] else "guess", 10.5, SOFT, anchor="rm", shadow=False)
         if not top:
-            d.rounded_rectangle([28 * S, 154 * S, 392 * S, 330 * S], radius=14 * S, fill=(*BOX, 255))
-            for i, ln in enumerate(self.wrap(f"It hasn't looked yet. When the challenges are done, it opens the game's stage menus and reads what every map and chapter pays "
-                                             f"and your best time on it. Then it farms the one that gives the most {aim} an hour. "
-                                             "The look takes a minute or two, and it remembers it for 3 days.", 13.5, 330)[:9]):
-                self.text(d, 46, 176 + i * 19, ln, 13.5, SOFT, anchor="lm", shadow=False)
+            d.rounded_rectangle([28 * S, 154 * S, 392 * S, 400 * S], radius=14 * S, fill=(*BOX, 255))
+            self.text(d, UW / 2, 182, "Which stage pays you the most?", 17, CREAM, "f_num", shadow=False)
+            for i, ln in enumerate(self.wrap("It opens the stage menus in your game and reads what every map and chapter pays you, and how fast you beat it. "
+                                             "Then it lists the best ones for gold and for gems. No matches are played. It takes 2 to 4 minutes.", 13.5, 330)[:6]):
+                self.text(d, 46, 210 + i * 19, ln, 13.5, SOFT, anchor="lm", shadow=False)
+            button("farm_look", 46, 318, 374, 360, f"Find my best {aim.replace('gems', 'gem')} stage", True)
+            for i, ln in enumerate(self.wrap(self.scan_note or "Be in the lobby, with your best team on.", 12.5, 330)[:2]):
+                self.text(d, UW / 2, 376 + i * 15, ln, 12.5, GOLD if self.scan_note else SOFT, shadow=False)
         w = self.stages.when
         day = datetime.datetime.fromtimestamp(w) if w else None
-        note = "Looks at the maps when you start" if not day else "Looked " + ("today" if day.date() == datetime.date.today() else day.strftime("%b %d")) + day.strftime(" at %I:%M %p").replace(" 0", " ")
+        note = "" if not top else "Looks again when the side farm starts" if not day else "Looked " + ("today" if day.date() == datetime.date.today() else day.strftime("%b %d")) + day.strftime(" at %I:%M %p").replace(" 0", " ")
         self.text(d, 28, 387, note, 12.5, SOFT, anchor="lm", shadow=False)
-        if day:
-            button("farm_look", 276, 371, 392, 403, "Look again")
+        if top:
+            button("farm_look", 276, 371, 392, 403, "Check again")
         d.rounded_rectangle([28 * S, 411 * S, 392 * S, 462 * S], radius=14 * S, fill=(*BOX, 255))
-        tip = ("It is off. Switch it on to farm between half-hourly sets." if not q["farm_on"] else
-               "Press STOP and START to use a change you make now." if self.running() and self.aim != aim else
-               "A guess comes from what a win pays and your best time. After some farming it uses your real numbers.")
+        tip = (self.scan_note if self.scan_note and top else "It is off. Switch it on to farm between half-hourly sets." if not q["farm_on"] else
+               "A change you make now starts after this match." if self.running() and self.aim != aim else
+               "First it plays the top 3 for real, half an hour each. Then it stays with the one that paid you the most.")
         for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:2]):
             self.text(d, 44, 428 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
+
+    def farm_items(self, d, H, button):
+        """An item: pick one, see where it drops."""
+        S, q = self.S, self.set
+        here = {n for r in self.stages.rows for n in (r.get("items") or {})}
+        for i, n in enumerate(ITEMS[:12]):
+            x, y, on = 28 + i % 3 * 122.7, 122 + i // 3 * 36, n == q["farm_item"]
+            d.rounded_rectangle([x * S, y * S, (x + 118.6) * S, (y + 32) * S], radius=11 * S, fill=(*(ACC if on else HOT if self.hot == f"farm_i{i}" else BTN if not here or n in here else DIM), 255))
+            words = n.split()
+            lines = [n] if len(n) < 15 else [" ".join(words[:-1]), words[-1]]
+            for k, ln in enumerate(lines):
+                self.text(d, x + 59, y + 16 + (k - (len(lines) - 1) / 2) * 13, ln, 13.5 if len(lines) == 1 else 12, CREAM if on or not here or n in here else SOFT, shadow=False)
+            H[f"farm_i{i}"] = (x, y, x + 118.6, y + 32)
+        item, top = q["farm_item"], self.ranking("item")[:3]
+        self.text(d, 28, 284, f"Best stages for {item}", 15, CREAM, anchor="lm", shadow=False)
+        doing = self._auto if self.running() and self.aim == "item" else None
+        if top:
+            self.text(d, 392, 285, "an hour", 11.5, SOFT, anchor="rm", shadow=False)
+            for i, o in enumerate(top):
+                y, j = 296 + i * 27, o["job"]
+                me = j == doing if doing else i == 0
+                d.rounded_rectangle([28 * S, y * S, 392 * S, (y + 24) * S], radius=8 * S, fill=(*(HOT if me else BOX), 255))
+                n = f"{o['pay']:g}" + ("" if o["chance"] >= 1 else f" at {o['chance'] * 100:.0f}%") + " a win"
+                self.text(d, 38, y + 12, f"{j['farm_mode']}: {self.farm_name(True, j)}", 12.5, CREAM, anchor="lm", shadow=False)
+                self.text(d, 330, y + 12, n, 11, SOFT, anchor="rm", shadow=False)
+                self.text(d, 382, y + 12, f"{o['rate']:,.0f}", 13.5, GOLD, "f_num", "rm", shadow=False)
+        else:
+            d.rounded_rectangle([28 * S, 296 * S, 392 * S, 374 * S], radius=12 * S, fill=(*BOX, 255))
+            t = f"None of the stages you can play gives {item}." if here else "It has to look at your stages once, to see where everything drops. No matches are played."
+            for i, ln in enumerate(self.wrap(t, 13, 334)[:3]):
+                self.text(d, 44, 318 + i * 18, ln, 13, SOFT, anchor="lm", shadow=False)
+        button("farm_look", 28 if not here else 262, 383, 392, 413, "Find it in my stages" if not here else "Check again", not here)
+        if here:
+            most = max((o["most"] for o in top), default=0)
+            self.text(d, 28, 398, f"The game gives {most} a day" if most else "No daily limit" if top else "", 12.5, SOFT, anchor="lm", shadow=False)
+        d.rounded_rectangle([28 * S, 420 * S, 392 * S, 464 * S], radius=12 * S, fill=(*BOX, 255))
+        tip = (self.scan_note or ("It is off. Switch it on to farm between half-hourly sets." if not q["farm_on"] else
+               "You have all of these for today. It farms gold until tomorrow." if here and self.day_full() else
+               "When you have the most for one day, it farms gold until the next day." if here and top and top[0]["most"] else "It plays the first one. If you lose there, it goes easier."))
+        for i, ln in enumerate(self.wrap(tip, 12, 340)[:2]):
+            self.text(d, 42, 433 + i * 16, ln, 12, SOFT, anchor="lm", shadow=False)
 
     def farm_list(self, d, H, row, y):
         """The open drop-down, drawn over everything else on the page."""
         S, key, opts, cur = self.S, row[0], row[2], row[3]
         for k in list(H):  # what lies under the list can't be pressed
-            if k not in ("back", "farm_on", "farm_s0", "farm_s1", "farm_s2", "farm_aim0", "farm_aim1", "farm_aim2") and k != key:
+            if k not in ("back", "farm_on", "farm_s0", "farm_s1", "farm_s2", "farm_aim0", "farm_aim1", "farm_aim2", "farm_aim3") and k != key:
                 del H[k]
         grid = len(opts) > 5
         top, cell = y + 45, 46 if grid else 36
@@ -3670,14 +3943,15 @@ class App(tk.Tk):
             H[name] = (a, b, c, e)
 
     def farm_click(self, n):
-        q = self.set
+        q, self._farm_touch = self.set, time.time()
         if n == "farm_on":
             q["farm_on"], self.drop = not q["farm_on"], None
         elif n.startswith("farm_aim"):
             q["farm_aim"], self.drop = AIMS[int(n[8:])], None
+        elif n.startswith("farm_i") and n[6:].isdigit():
+            q["farm_item"], self.scan_note = ITEMS[int(n[6:])], ""
         elif n == "farm_look":
-            self.stages.when, self.stages.caps = 0, {}
-            self.stages.save()
+            self.find_best()
         elif n.startswith("farm_s") and n[6:].isdigit():
             self.save_settings()
             i, self.drop = int(n[6:]), None
@@ -3706,6 +3980,40 @@ class App(tk.Tk):
         else:
             self.drop = None if self.drop == n else n
         self.save_settings()
+
+    def find_best(self):
+        """The button on Most gold / Most gems: go through every stage now and show which ones pay this player the most."""
+        self.stages.caps = {}
+        if self.running() or self.opening or self.ending:
+            self.stages.when, self.scan_note = 0, "It looks again the next time the side farm starts."
+            self.stages.save()
+            return
+        self.only_scan, self.scan_note = True, ""
+        self.log("Finding the best stages for you")
+        if IS_WIN and not window_candidates():
+            self.opening = True
+            threading.Thread(target=self.open_game, daemon=True).start()
+        else:
+            self.toggle()
+
+    def scan_only(self):
+        """Look at every stage, then show the list."""
+        self.set_state("scan")
+        self.set_screen("Opening the stage menu")
+        self.stages.when = 0
+        try:
+            self.scout()
+            best = {a: self.ranking(a)[:1] for a in ("gold", "gems")}
+            for a, o in best.items():
+                if o:
+                    self.log(f"Best for {a}: {self.farm_name(q=o[0]['job'])}, about {round(o[0]['rate'], -2):,.0f} an hour")
+            self.scan_note = "Done. The first one is your best." + ("" if self.set["farm_on"] else " Switch the side farm on to play it.")
+            self.step("Found your best stages" + "".join(f"\nMost {a}: {self.farm_name(q=o[0]['job'])}" for a, o in best.items() if o), loud=True)
+            self.chime("done")
+        except (Dropped, FarmError) as e:
+            why = "Roblox was disconnected" if isinstance(e, Dropped) else f"It {e}"
+            self.log(f"Finding the best stages: {why}")
+            self.scan_note = f"{why}. Go to the lobby in the game, then press the button again."
 
     def open_page(self, name):
         self.page, self.page_open, self.scroll, self.sheet_key, self.hot, self.note, self.drop = name, True, 0, None, None, "", None
@@ -3767,7 +4075,7 @@ class App(tk.Tk):
             if self.ending:
                 self.stop_evt.set()
             elif self.opening:
-                self.opening = False
+                self.opening = self.only_scan = False
             elif IS_WIN and not self.running() and not window_candidates():  # Roblox is closed: open it first
                 self.log("Roblox is closed. Opening it")
                 self.opening = True
@@ -3784,7 +4092,15 @@ class App(tk.Tk):
             self.restart()
         elif n.startswith("per") and n[3:].isdigit():
             self.period = int(n[3:])
-        elif n in ("rejoin", "mouse", "sound", "tester", "pics", "ease"):
+        elif n in ("stop_by+", "stop_by-"):
+            ks = list(STOPS)
+            self.set["stop_by"] = ks[(ks.index(self.set["stop_by"]) + (1 if n[-1] == "+" else -1)) % len(ks)]
+            self.plan_stop()
+            self.save_settings()
+        elif n.startswith("then") and n[4:].isdigit():
+            self.set["stop_then"] = list(THENS)[int(n[4:])]
+            self.save_settings()
+        elif n in ("rejoin", "mouse", "sound", "tester", "pics", "ease", "daily", "weekly", "reopen", "chamber", "gifts"):
             self.set[n] = not self.set[n]
             self.save_settings()
             if n == "sound" and self.set[n]:
@@ -3965,8 +4281,16 @@ class App(tk.Tk):
                 self.set["farm_aim"] = d["farm_aim"]
             for k in ("rejoin", "sound", "mouse", "pics", "ease"):
                 self.set[k] = bool(d.get(k, True))
-            for k in ("small", "tester"):
+            for k in ("daily", "weekly", "reopen", "gifts"):
+                self.set[k] = bool(d.get(k, True))
+            for k in ("small", "tester", "chamber"):
                 self.set[k] = bool(d.get(k, False))
+            if d.get("farm_item") in ITEMS:
+                self.set["farm_item"] = d["farm_item"]
+            if d.get("stop_by") in STOPS:
+                self.set["stop_by"] = d["stop_by"]
+            if d.get("stop_then") in THENS:
+                self.set["stop_then"] = d["stop_then"]
             if d.get("look") in dict(LOOKS):
                 self.set["look"] = d["look"]
             if d.get("goal") in GOALS:
@@ -4247,6 +4571,9 @@ class App(tk.Tk):
         self._force_screen = False
         self.stop_evt.clear()
         self.close_page()
+        if self.napping:
+            self.napping = False
+            self.awake(False)
         self.mode = "start"
         self.worker = threading.Thread(target=self.macro, args=(self.set["timeout"] * 60, self.set["buffer"]), daemon=True)
         if self.set["small"]:
@@ -4260,6 +4587,9 @@ class App(tk.Tk):
         self.grow()
         self.deiconify()
         self.lift()
+        if self.only_scan:
+            self.only_scan = False
+            self.open_page("farm")
 
     # ---------------------------------------------------------------- worker bits
     def pause(self, seconds):
@@ -4278,8 +4608,14 @@ class App(tk.Tk):
                 user32.ShowWindow(hwnd, 9)
             rect = self.get_rect()
             if rect:
-                self._screen_mode = False
+                self._screen_mode, self._had = False, True
                 return rect
+            if getattr(self, "_had", False) and self.set["reopen"]:  # it was there before
+                if time.time() - t0 > 10:
+                    raise Gone()
+                if self.stop_evt.wait(.5):
+                    raise Stopped()
+                continue
             if getattr(self, "_screen_mode", False):
                 w, h = pyautogui.size()
                 return None, 0, 0, w, h
@@ -4520,8 +4856,10 @@ class App(tk.Tk):
             self.pause(.35)
         return False
 
-    def end_session(self, afk):
-        """End from the phone: stop the macro, close the game or leave the player in the AFK Chamber, then close this app."""
+    def end_session(self, afk, nap=False):
+        """Stop the macro, then close the game or leave the player in the AFK Chamber. After that this app closes,
+        or (nap) stays in the background so the phone can start it again."""
+        done = "The app is asleep. Press Start whenever you want" if nap else "Closing the app"
         self.ending = True
         try:
             self.opening = False
@@ -4541,7 +4879,7 @@ class App(tk.Tk):
                 self.step("Going to the AFK Chamber", pic=False)
                 there, why = False, "it didn't find the way there"
                 try:
-                    if not self.in_game(True):
+                    if not any(self.in_game(True) or self.stop_evt.wait(2) for _ in range(7)):  # our own window may still be in front
                         why = "Anime Incursion isn't open"
                     else:
                         there = self.go_afk()
@@ -4555,17 +4893,103 @@ class App(tk.Tk):
                     self.log(f"AFK Chamber: {why}")
                     self.step(f"\u26a0\ufe0f Couldn't get into the AFK Chamber: {why}. Nothing was closed. Press End session to try again.", loud=True)
                     return
-                self.step("You're in the AFK Chamber. Closing the app", loud=True)
+                self.step(f"You're in the AFK Chamber. {done}", loud=True)
             else:
                 closed = close_roblox() if IS_WIN else True
                 time.sleep(1.5)
-                self.step("Roblox is closed. Closing the app" if closed else "Roblox was already closed. Closing the app", loud=True, pic=False)
+                self.step(("Roblox is closed. " if closed else "Roblox was already closed. ") + done, loud=True, pic=False)
+            if nap:
+                self.log("Asleep. Press START, or Start on your phone")
+                self.napping = True
+                self.ui(self.awake, True, False)  # the PC stays on, or the phone couldn't reach it
+                return
             self.phone.finish()
             self.ui(self.on_close)
         finally:
             self.ending = False
             self.stop_evt.clear()
-            self.ui(lambda: self.mode == "afk" and (setattr(self, "mode", "idle"), self.deiconify()))
+            self.ui(lambda: self.mode == "afk" and (setattr(self, "mode", "idle"), self.napping or self.deiconify()))
+
+    def take_gifts(self, fr):
+        """In the lobby: collect the free login rewards. Presses only Claim All on the two free tabs. Returns True if it opened that page."""
+        if not self.set["gifts"] or time.time() < getattr(self, "_gifts_at", 0):
+            return False
+        self._gifts_at = time.time() + 2 * 3600
+        near = self.vis.near_word
+        icon = next(((x, y) for t, x, y in self.vis.words(fr) if near(t, "dailys", .84) and x > fr.ox + .85 * fr.w), None)
+        if not icon:
+            self._gifts_at = time.time() + 1800
+            return False
+        self.log("Looking for free login rewards")
+        self.click(icon[0], icon[1] - .02 * fr.h)
+        page = lambda f: any(near(t, "claimall", .84) for t, _, _ in self.vis.words(f)) and any(near(t, "releaserewards", .84) or near(t, "dailyrewards", .84) for t, _, _ in self.vis.words(f))  # noqa: E731
+        if not self.until(page, 8, 1.0):
+            return True
+        got = 0
+        for tab in ("dailyrewards", "releaserewards"):
+            fr = self.frame()
+            at = next(((x, y) for t, x, y in self.vis.words(fr) if near(t, tab, .88) and x < fr.ox + .3 * fr.w), None)
+            if not at:
+                continue
+            self.click(*at)
+            self.pause(1.4)
+            for _ in range(2):
+                fr = self.frame()
+                b = next(((x, y) for t, x, y in self.vis.words(fr) if near(t, "claimall", .84)), None)
+                if not b or not self.vis.is_green(fr, *b):
+                    break
+                self.click(*b)
+                got += 1
+                self.pause(2.5)
+                fr = self.frame()
+                if not page(fr):  # a page that shows what you got
+                    self.close_popup(fr)
+                    self.pause(1.0)
+                else:
+                    break
+        for _ in range(4):
+            fr = self.frame()
+            if not page(fr) and not self.vis.popup(fr):
+                break
+            x = self.vis.find_x(fr)
+            if x:
+                self.click(*x[:2])
+            self.pause(1.5)
+        if got:
+            self.log("Collected your free login reward" + ("s" if got > 1 else ""))
+            self.step("Collected your free login reward" + ("s" if got > 1 else ""))
+        return True
+
+    def reopen(self):
+        """Roblox closed while the macro runs: open the game again and carry on."""
+        if time.time() - self._moved_at < 15:  # someone is at the PC, so that was on purpose
+            self._why = "Roblox was closed while you were using the PC, so the macro stopped"
+            raise Stopped()
+        now = time.time()
+        self._opens = [t for t in getattr(self, "_opens", []) if now - t < 3600] + [now]
+        if len(self._opens) > 4:
+            raise RuntimeError("Roblox keeps closing")
+        if pc_locked():
+            raise RuntimeError("Roblox closed, and the PC is on the lock screen")
+        self.log("Roblox closed. Opening it again")
+        self.set_state("open")
+        self.step("Roblox closed. Opening it again", loud=True, pic=False)
+        self.discord.send("Roblox closed", "Opening it again and going back in by itself.", Discord.GOLD)
+        t0, tries = time.time(), 0
+        while time.time() - t0 < 420:
+            if tries == 0 or (tries < 3 and time.time() - t0 > 180 * tries and not window_candidates()):
+                tries += 1
+                try:
+                    open_link(GAME_LINK)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"Roblox didn't open: {e}")
+            self.pause(5)
+            if self.in_game(True):
+                self._had, self._rejoins = True, []
+                self.log("Back in the game")
+                self.step("Back in the game", loud=True)
+                return
+        raise RuntimeError("Couldn't get back into the game")
 
     def close_popup(self, fr):
         """Close what the game puts over the lobby after joining."""
@@ -4578,6 +5002,15 @@ class App(tk.Tk):
             return True
         if not p:
             return False
+        if self.set["gifts"] and getattr(self, "_claims", 0) < 6 and self.running():  # the free login rewards open by themselves
+            b = next(((x, y) for t, x, y in self.vis.words(fr) if self.vis.near_word(t, "claimall", .84)), None)
+            if b and self.vis.is_green(fr, *b) and any(self.vis.near_word(t, k, .84) for t, _, _ in self.vis.words(fr) for k in ("releaserewards", "dailyrewards")):
+                self._claims = getattr(self, "_claims", 0) + 1
+                self.click(*b)
+                self.log("Collected a free login reward")
+                self.step("Collected a free login reward")
+                self.pause(2.5)
+                return True
         self.log(f"Closing the {p[0]} page")
         self.step(f"Closing the {p[0]} page")
         self.click(*p[1])
@@ -4699,8 +5132,10 @@ class App(tk.Tk):
         """Block until the Challenge Stages screen is showing. Clicks 'Choose Stage' if an end screen is up."""
         t0 = time.time()
         told = False
-        last_nav = asked = 0
+        last_nav = asked = looked = busy = 0
         while True:
+            if self.end_due():
+                raise Enough()
             fr = self.frame()
             title = self.vis.challenge(fr)
             if title:
@@ -4719,6 +5154,9 @@ class App(tk.Tk):
                     self.step("Opening the half-hourly challenges")
                 else:
                     nav = self.button(fr, "play")
+                    if nav and getattr(fr, "_words", None) and not self.vis.popup(fr) and self.take_gifts(fr):
+                        last_nav, t0 = 0, time.time()
+                        continue
                     if nav:
                         self.log("In the lobby, opening Play")
                 if getattr(fr, "_words", None) and self.close_popup(fr):
@@ -4737,16 +5175,31 @@ class App(tk.Tk):
                 if self.rejoin(fr):
                     t0 = time.time()  # loading the game again takes a while
                     continue
+            if not title and time.time() - t0 > 12 and time.time() - looked > 12:  # started in the middle of a match
+                looked = time.time()
+                at = self.vis.place(fr)
+                busy = busy or (looked if at in ("match", "panel") else 0)
+                if at not in ("match", "panel"):
+                    busy = 0
+                elif at == "panel":
+                    self.tap(fr, "close")
+                elif looked - busy > 80:
+                    self.log("This match keeps going, so it leaves it")
+                    self.step("Leaving the match that was still running")
+                    self.leave_match()
+                    busy, t0 = 0, time.time()
             if not told and time.time() - t0 > 20:
                 self.log("Waiting for the Challenge Stages screen - open it in the game.")
                 self.set_state("search")
                 told = True
             self.pause(1.2)
 
-    def play(self, i, tab):
+    def play(self, i, tab, name=None):
+        who = name or f"Challenge {i + 1}"
+        self.extra = name
         self.set_state("play", i)
         self.set_screen("Opening it")
-        self.log(f"Challenge {i + 1}: opening")
+        self.log(f"{who}: opening")
         focus_window(self.need_rect()[0])
         self.click(tab.x, tab.y)
         self.pause(0.25)
@@ -4758,19 +5211,19 @@ class App(tk.Tk):
             room = self.until(lambda f: self.button(f, "create"), 8)
             if not room:
                 if attempt == 0 and self.vis.challenge(self.frame()):
-                    self.log(f"Challenge {i + 1}: the game is slow, trying again")
+                    self.log(f"{who}: the game is slow, trying again")
                     self.speed = max(self.speed, 1.5)
                     self.click(tab.x, tab.y)
                     continue
-                self.log(f"Challenge {i + 1}: no Create Room button found - skipping.")
+                self.log(f"{who}: no Create Room button found - skipping.")
                 return False
             self.click(*room, measure=True)
-            self.log(f"Challenge {i + 1}: Create Room clicked")
+            self.log(f"{who}: Create Room clicked")
             if self.until(lambda f: not self.vis.challenge(f), 6):
                 started = True
                 break
         if not started:
-            self.log(f"Challenge {i + 1}: couldn't start - moving on.")
+            self.log(f"{who}: couldn't start - moving on.")
             return False
 
         # From the lobby a Party screen comes first and needs Start; from inside a match it goes straight in.
@@ -4778,15 +5231,15 @@ class App(tk.Tk):
         while time.time() - t0 < 10:
             start = self.button(self.frame(), "start", every=1.5)
             if start:
-                self.log(f"Challenge {i + 1}: Party screen - clicking Start")
+                self.log(f"{who}: Party screen - clicking Start")
                 self.click(*start)
                 self.pause(2.5)
                 t0 = time.time()
             else:
                 self.pause(0.5)
         self.set_screen("Match in progress")
-        self.log(f"Challenge {i + 1}: match started, waiting for the end...")
-        self.step(f"Challenge {i + 1} started")
+        self.log(f"{who}: match started, waiting for the end...")
+        self.step(f"{who} started")
 
         t0 = time.time()
         end, looked, autos = None, 0, 0
@@ -4812,17 +5265,17 @@ class App(tk.Tk):
             self.pause(1.5)
 
         if end == "back":
-            self.log(f"Challenge {i + 1}: back on the Challenge screen.")
+            self.log(f"{who}: back on the Challenge screen.")
             self.tally.unread += 1
             return True
         won = False
         if end == "ended":
             won = bool(self.vis.find(fr, "victory", 0.85)) or any(t == "victory" for t, _, _ in self.vis.words(fr))
             self.set_screen("Victory!" if won else "Match over")
-            self.log(f"Challenge {i + 1}: {'Victory!' if won else 'match over (not a win)'}")
-            self.step(f"Challenge {i + 1} {'won' if won else 'lost'}")
+            self.log(f"{who}: {'Victory!' if won else 'match over (not a win)'}")
+            self.step(f"{who} {'won' if won else 'lost'}")
         else:
-            self.log(f"Challenge {i + 1}: timed out waiting, looking for Choose Stage")
+            self.log(f"{who}: timed out waiting, looking for Choose Stage")
         self.pause(1.5)  # let the rewards panel finish moving
         pos = self.until(lambda f: self.button(f, "choose", every=1.5), 30)
         if not pos:
@@ -4841,6 +5294,46 @@ class App(tk.Tk):
             self.log("Rewards: " + ", ".join(f"{v if v > 0 else '?'} {k}" for k, v in got.items()))
         self.press_choose_stage(pos)
         return won
+
+    def extras(self, fr):
+        """The Daily and the Weekly Challenge, when their reward is still there. Returns True if it played one."""
+        for kind, name in EXTRA.items():
+            if not self.set[kind] or time.time() < self._extra_wait.get(kind, 0):
+                continue
+            c = self.vis.card(fr, kind)
+            if not c or not c[2]:
+                continue
+            self.log(f"{name}: its reward is still there")
+            self.click(c[0], c[1])
+            self.pause(.8)
+            if not self.until(lambda f: self.vis.card_open(f, kind), 10):  # noqa: B023
+                self._extra_wait[kind] = time.time() + 1200
+                self.log(f"{name}: its page didn't open, trying again later")
+                return True
+            keep, self.tally, t0, self._dropped = self.tally, Tally(), time.time(), False
+            try:
+                won = self.play(None, Tab(c[0], c[1], False, 1.0), name)
+            finally:
+                got, self.tally, self.extra = self.tally, keep, None
+                self.pics = self.pics[:-1] if got.wins else self.pics
+            if self._dropped:
+                return True
+            if got.wins or got.lost:
+                self.count(name, got.wins, got.lost, time.time() - t0, got.items)
+            if won and got.wins:
+                self.total.add(got.items)
+                self.step(f"{name} done. Earned: {got.line()}", loud=True)
+                self.discord.send(f"{name} done", "Its reward is yours.", Discord.GREEN, got.fields())
+                self._extra_tries[kind] = 0
+                self._extra_wait[kind] = time.time() + 900
+            else:
+                n = self._extra_tries[kind] = self._extra_tries.get(kind, 0) + 1
+                if n >= 2:
+                    self._extra_tries[kind], self._extra_wait[kind] = 0, time.time() + 10 * 3600
+                    self.step(f"{name}: couldn't win it twice. It tries again in 10 hours")
+                    self.discord.send(f"{name} not won", "It lost twice, so it leaves it for now and tries again in 10 hours. Stronger units help.", Discord.GOLD)
+            return True
+        return False
 
     def no_autoplay(self):
         self.trouble("AutoPlay is off", "Turn AutoPlay on, at the bottom left of the match. Without it your units don't get placed.")
@@ -4886,9 +5379,12 @@ class App(tk.Tk):
         self.pause(0.8)
 
     def wait_reset(self, tabs, buffer):
-        """Nothing left to run. Wait for the reset using the game's own timer, and notice the reset on screen."""
-        self.set_state("wait")
+        """Nothing left to run. Wait for the reset using the game's own timer, and notice the reset on screen.
+        Returns True after a reset, False when there is something else to do."""
         left0 = self.timer_left()
+        if self.set["chamber"] and left0 and left0 > 240 and self._chamber_no < 2:
+            return self.wait_in_chamber(buffer)
+        self.set_state("wait")
         self.log("Nothing left to run - waiting for the reset"
                  + (f" ({int(left0) // 60:02d}:{int(left0) % 60:02d} on the game timer)." if left0 is not None else "."))
         base_unc = sum(1 for t in tabs if not t.cleared)
@@ -4914,7 +5410,7 @@ class App(tk.Tk):
                         if unc > base_unc or jumped or late:
                             self.log("Reset detected - starting again.")
                             self.pause(max(1.0, buffer))
-                            return
+                            return True
                     last_read = left
                     # keeps the session alive (Roblox disconnects after 20 idle minutes) and refreshes the list
                     if time.time() - last_touch > 240:
@@ -4922,9 +5418,42 @@ class App(tk.Tk):
                         self.half_hourly(title, fr)
                 else:
                     self.wait_challenge()
+            if self.wrap_up():
+                return False
             if self.timer_left() is None and self.clock_left() <= 0 and time.time() - last_scan > 3:
                 last_scan = 0  # no game timer: keep polling after the clock boundary
             self.pause(1)
+
+    def wait_in_chamber(self, buffer):
+        """Earn in the AFK Chamber until the next challenges are out."""
+        self.log("Nothing left to run - waiting in the AFK Chamber")
+        self.set_state("chamber")
+        there = False
+        try:
+            there = self.go_afk(130)
+        except Gone:
+            raise
+        except Dropped:
+            pass
+        if not there:
+            self._chamber_no += 1
+            self.log("Couldn't get into the AFK Chamber" + (", waiting in the lobby from now on" if self._chamber_no > 1 else ""))
+            return False
+        self._chamber_no = 0
+        self.step("In the AFK Chamber until the next challenges")
+        seen, away = time.time(), 0
+        while (self.timer_left() or 0) > 1 and not self.wrap_up():
+            self.pause(2)
+            if time.time() - seen > 20:
+                seen = time.time()
+                away = 0 if self.vis.place(self.frame()) == "afk" else away + 1
+                if away > 1:
+                    self.log("Not in the AFK Chamber anymore")
+                    return False
+        if self.wrap_up():
+            return False
+        self.pause(max(1.0, buffer))
+        return True
 
     # ------------------------------------------------------------------- side farm
     def job(self):
@@ -4941,18 +5470,35 @@ class App(tk.Tk):
     def count(self, name, won, lost, secs, items):
         """Add to the stats, and say so once when today's gold goal is reached."""
         self.history.add(name, won, lost, secs, items)
+        if name.startswith(tuple(m + ":" for m in STAGES)):
+            self.stages.earned(items)
         goal, today = self.set["goal"], datetime.date.today().isoformat()
         if goal and self.set["goal_day"] != today:
             gold = sum(r["items"].get("Gold", 0) for r in self.history.total(1).values())
             if gold >= goal:
                 self.set["goal_day"] = today
+                self._goal_hit = True
                 self.ui(self.save_settings)
                 self.log(f"Daily goal reached: {gold:,} gold")
                 self.discord.send("Daily goal reached", f"**{gold:,}** gold today. Your goal was {goal:,}.", Discord.GREEN)
                 self.chime("goal")
 
     # ------------------------------------------------------------------- finding the best stage
+    def day_full(self, item=None):
+        """Has the player all of this item the game gives in a day?"""
+        item = item or self.set["farm_item"]
+        most = max((r["items"][item][3] for r in self.stages.rows if item in (r.get("items") or {})), default=0)
+        if not most:
+            return False
+        today = datetime.datetime.now(datetime.timezone.utc).date()  # the game's day starts at midnight UTC
+        fresh = datetime.datetime.fromtimestamp(self.stages.when, datetime.timezone.utc).date() == today
+        seen = max(r["items"][item][2] for r in self.stages.rows if item in (r.get("items") or {})) if fresh else 0
+        since = self.stages.got.get(item, 0) if self.stages.got_day == str(today) else 0
+        return seen + since + getattr(self, "_item_now", 0) >= most
+
     def ranking(self, aim):
+        if aim == "item":
+            return rank_items(self.stages.rows, self.set["farm_item"], self.stages.limits(), self.history.total(30))
         return rank_stages(self.stages.rows, aim, self.stages.limits(), self.history.total(30))
 
     def menu_at(self, mode, i, diff, ch=None):
@@ -4994,7 +5540,7 @@ class App(tk.Tk):
         spots = self.vis.chapter_spots(m, info["chapters"])
         for ch in range(info["chapters"]):
             left = self.timer_left()
-            if left is not None and left < 50:
+            if left is not None and left < 50 and not self.only_scan:
                 raise Late()
             self.set_screen(f"Looking at stage {min(total, n + ch + 1)} of {total}")
             card = pay = None
@@ -5023,7 +5569,7 @@ class App(tk.Tk):
                     break  # locked, so the ones after it are too
                 continue
             out.append({"mode": mode, "map": info["maps"][i], "ch": ch, "diff": diff, "meter": METERS[-1], **pay,
-                        "best": None if card["first"] else card["best"]})
+                        "best": None if card["first"] else card["best"], "items": self.vis.stage_items(self.frame(), m["panel"])})
             if len(out) > 1 and not out[-1]["best"] and not out[-2]["best"]:
                 break  # not beaten on this difficulty, so neither are the ones after it
         return out
@@ -5058,25 +5604,40 @@ class App(tk.Tk):
                 n += info["chapters"]
         if not rows:
             raise FarmError("couldn't read what the stages pay")
-        self.stages.rows, self.stages.when, self._scouted = rows, time.time(), {}
+        self.stages.rows, self.stages.when, self._scouted, self.stages.got = rows, time.time(), {}, {}
         self.stages.seen = [f"{m}|{x}" for m, v in STAGES.items() for x in v["maps"]]
         self.stages.save()
         self.log(f"Read {len(rows)} stages in {span(time.time() - t0)}")
 
     def best_job(self):
-        """The stage to farm for gold or gems right now, or None."""
-        if not self.stages.fresh():
+        """The stage to farm for gold, gems or an item right now, or None."""
+        aim, self._item_now = self.aim, 0
+        if not self.stages.fresh() or (aim == "item" and not any("items" in r for r in self.stages.rows)):
             left = self.timer_left()
             if left is None or left > 200:
                 self.scout()
             elif not self.stages.rows:
                 return None
-        for o in self.ranking(self.aim):
+        if aim == "item":
+            item = self.set["farm_item"]
+            why = f"You have all the {item} the game gives today" if self.day_full() else "" if self.ranking("item") else f"No stage you can play gives {item}"
+            if why:
+                aim = "gold"
+                if self._best != why:
+                    self.log(why + ". Farming gold")
+                    self.step(why + ". Farming gold")
+                self._best = why
+        ranks = [o for o in self.ranking(aim) if (o["job"]["farm_mode"], o["job"]["farm_map"], o["job"]["farm_ch"]) not in self._blocked]
+        new = [o for o in ranks[:3] if not o["real"] and o["rate"] > .7 * ranks[0]["rate"]]
+        if new and any(o["real"] for o in ranks[:3]):
+            self.log("Trying another of the best stages for real, to be sure")
+        for o in new[:1] or ranks[:1]:
             j = o["job"]
-            if (j["farm_mode"], j["farm_map"], j["farm_ch"]) not in self._blocked:
+            if j:
                 if j != self._best:
-                    self._best = j
-                    self.log(f"Best for {self.aim}: {self.farm_name(q=j)}, about {round(o['rate'], -2):,.0f} an hour")
+                    if not isinstance(self._best, str):
+                        self._best = j
+                    self.log(f"Best for {self.set['farm_item'] if aim == 'item' else aim}: {self.farm_name(q=j)}, about {round(o['rate'], -2 if o['rate'] > 999 else 0):,.0f} an hour")
                 return dict(j)
         return None
 
@@ -5100,6 +5661,42 @@ class App(tk.Tk):
         q = q or self.set
         t = f"{STAGES[q['farm_mode']]['maps'][q['farm_map']]}, chapter {q['farm_ch'] + 1}"
         return t if short else f"{q['farm_mode']}: {t}, {DIFFS[q['farm_diff']]} {q['farm_meter']}%"
+
+    def farm_key(self):
+        q = self.set
+        slots = [{k: q[k] for k in SLOT} if i == q["farm_slot"] else v for i, v in enumerate(q["farm_slots"])]
+        return json.dumps([q["farm_on"], q["farm_aim"], q["farm_item"] if q["farm_aim"] == "item" else ""] + ([slots, q["farm_every"]] if q["farm_aim"] == "mine" else []))
+
+    def farm_sync(self):
+        """Take over what the player chose for the side farm since the last look."""
+        now = self.farm_key()
+        if now != self._farm_now:
+            if self._farm_now is not None:
+                self.log("Side farm: using your new choice")
+            self._farm_now, q = now, self.set
+            slots = [{k: q[k] for k in SLOT} if i == q["farm_slot"] else v for i, v in enumerate(q["farm_slots"])]
+            self.slots = [dict(v) for v in slots if v]
+            self.farm_i, self.farm_used, self.aim, self._auto, self._best, self._farm_broken = 0, 0.0, q["farm_aim"], None, None, False
+
+    def farm_changed(self):
+        """Was the side farm changed while it runs? On the PC it waits a moment, because people click through a few things."""
+        return self._farm_now is not None and time.time() - getattr(self, "_farm_touch", 0) > 12 and self.farm_key() != self._farm_now
+
+    def plan_stop(self):
+        """Work out when to stop, from the setting."""
+        k, now = self.set["stop_by"], datetime.datetime.now()
+        self._stop_at = None
+        if k[0] == "h":
+            self._stop_at = time.time() + int(k[1:]) * 3600
+        elif k[0] == "t":
+            at = now.replace(hour=int(k[1:]), minute=0, second=0, microsecond=0)
+            self._stop_at = (at if at > now else at + datetime.timedelta(days=1)).timestamp()
+
+    def end_due(self):
+        return self._goal_hit if self.set["stop_by"] == "goal" else bool(self._stop_at and time.time() >= self._stop_at)
+
+    def wrap_up(self):
+        return self.end_due() or self.farm_changed()
 
     def reset_due(self):
         left = self.timer_left()
@@ -5312,7 +5909,7 @@ class App(tk.Tk):
             try:
                 self._auto = self.best_job()
                 if not self._auto:
-                    raise FarmError(f"found no stage that gives {self.aim}")
+                    raise FarmError(f"found no stage that gives {self.set['farm_item'] if self.aim == 'item' else self.aim}")
             except Late:
                 self.log("Side farm: new challenges are nearly out, looking at the stages later")
                 return True
@@ -5382,7 +5979,7 @@ class App(tk.Tk):
                         raise FarmError("lost 4 times in a row. Pick an easier stage, difficulty or meter")
                     self.press_choose_stage(pos)
                     left = self.timer_left()
-                    if left is not None and left < 45:
+                    if left is not None and left < 45 or self.wrap_up():
                         break
                     if self.turn_over(t0):
                         switch = True
@@ -5400,6 +5997,9 @@ class App(tk.Tk):
                 if checked and not ended and time.time() - read_at > (READ_EVERY if proven else min(READ_EVERY, 75)) and (self.timer_left() or 999) > 60:
                     read_at, was = time.time(), last  # so little is lost if someone presses STOP
                     last = self.read_session() or last
+                    if self.aim == "item" and last and base:
+                        n = self.set["farm_item"]
+                        self._item_now = max(0, last["items"].get(n, 0) - (base["items"].get(n, 0) if last is not base else 0))
                     if last and was and last is not was:
                         won, lost = ((last[k] or 0) - (was[k] or 0) for k in ("won", "lost"))
                         proven = won >= 2 and not lost
@@ -5415,8 +6015,11 @@ class App(tk.Tk):
                         start()
                         began, checked = time.time(), False
                 switch = switch or (not self.reset_due() and self.turn_over(t0))
-                if self.reset_due() or switch:
-                    self.log("Side farm: " + ("next stage's turn, finishing up" if switch else "new half-hourly challenges are out, finishing up"))
+                full = self.aim == "item" and getattr(self, "_item_now", 0) and self.day_full()
+                done = not self.reset_due() and (self.wrap_up() or full)
+                if self.reset_due() or switch or done:
+                    self.log("Side farm: " + ("finishing up to stop" if self.end_due() else f"that's all the {self.set['farm_item']} for today" if full else "you changed it, finishing up" if done else "next stage's turn, finishing up" if switch else
+                                              "new half-hourly challenges are out, finishing up"))
                     self.match_over_soon(min(150, self.timeout))
                     if not self.button(self.frame(), "choose", every=0):
                         last = None if ended else self.read_session()
@@ -5454,15 +6057,18 @@ class App(tk.Tk):
         add_panel()
         if tally.wins or tally.lost or tally.items:
             self.count(self.farm_name(q=job), tally.wins, tally.lost, spent, tally.items)
+            self._item_now = 0
             self.log(f"Side farm: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
             self.step(f"Side farm finished: {tally.wins} won, {tally.lost} lost. Earned: {tally.line()}")
             self.discord.send("Side farm finished", f"{self.farm_name(q=job)}\nWon **{tally.wins}**"
                               + (f", lost {tally.lost}" if tally.lost else "") + f", in {span(spent)}\n"
-                              + (f"Next: {self.farm_name(q=self.job())}" if switch else "It kept losing, so it goes on with something easier." if eased else
+                              + ("Stopping now." if self.end_due() else "Using your new side farm choice." if self.farm_changed() else f"Next: {self.farm_name(q=self.job())}" if switch else "It kept losing, so it goes on with something easier." if eased else
                                  "Going back to the half-hourly challenges."), Discord.GREEN, tally.fields())
         return not getattr(self, "_farm_broken", False)
 
-    FIXES = {"Choose Stage": "Press Choose Stage in the game yourself, then press START again.",
+    FIXES = {"keeps closing": "Restart your PC or update Roblox, then press START again.", "lock screen": "Unlock your PC, then press START again.",
+             "back into the game": "Open Roblox and join Anime Incursion yourself, then press START again.",
+             "Choose Stage": "Press Choose Stage in the game yourself, then press START again.",
              "chapter tabs": "Open Challenge Stages, click Half-Hourly, make sure nothing covers the game, then press START again."}
 
     def macro(self, timeout, buffer):
@@ -5471,6 +6077,9 @@ class App(tk.Tk):
         self._trouble = None
         self._farm_broken = False
         self._rejoins, self._box = [], 0
+        self._had, self._why, self._goal_hit, self._chamber_no, self._extra_wait, self._extra_tries, enough = False, None, False, 0, {}, {}, False
+        self.plan_stop()
+        self._farm_now = None
         play = list(self.set["play"])
         self.slots = [dict(v) for v in self.set["farm_slots"] if v] or [{k: self.set[k] for k in SLOT}]
         self.farm_i, self.farm_used = 0, 0.0
@@ -5480,63 +6089,86 @@ class App(tk.Tk):
         self.easy_on_pc()
         self._moved_at, self._ours, self.pics = 0.0, time.time() + 1.5, []
         threading.Thread(target=self.watch_mouse, daemon=True).start()
-        self.discord.send("Macro started", "You get a message here when the half-hourly challenges are done.")
+        if not self.only_scan:
+            self.discord.send("Macro started", "You get a message here when the half-hourly challenges are done.")
         try:
             rect = self.need_rect()
             self.log(f"Roblox found ({rect[3]}×{rect[4]}). Running.")
             self._maps_seen = False
             focus_window(rect[0])
             self.pause(1.5)
+            if self.only_scan:
+                self.scan_only()
+                return
             self.step("The macro is running", loud=True)
             attempts = {}
             misreads = 0
+            busy = None
             while True:
-                fr, title = self.wait_challenge()
-                tabs = self.vis.tabs(fr, title)
-                if len(tabs) < 3:  # Daily / Weekly is selected: they have a single chapter
-                    misreads += 1
-                    self.log("Selecting the Half-Hourly Challenge.")
-                    self.half_hourly(title, fr)
-                    if misreads >= 6:
-                        raise RuntimeError("Can't read the chapter tabs on this screen.")
-                    self.pause(1.0)
-                    continue
-                misreads = 0
-                self.set_stars(tabs)
-                left = self.timer_left()
-                if left is None or left < 90 or time.time() - getattr(self, "_timed", 0) > 420:  # we count along in between
-                    self._timed = time.time()
-                    self.set_timer(self.vis.read_timer(fr, title))
-                todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3 and play[i % NUM_STAGES]]
-                if not todo:
-                    self.set_finished(tabs)
+                try:
+                    fr, title = self.wait_challenge()
+                    tabs = self.vis.tabs(fr, title)
+                    if len(tabs) < 3:  # Daily / Weekly is selected: they have a single chapter
+                        misreads += 1
+                        self.log("Selecting the Half-Hourly Challenge.")
+                        self.half_hourly(title, fr)
+                        if misreads >= 6:
+                            raise RuntimeError("Can't read the chapter tabs on this screen.")
+                        self.pause(1.0)
+                        continue
+                    misreads = 0
+                    self.set_stars(tabs)
                     left = self.timer_left()
-                    if left is None:
-                        left = self.clock_left()
-                        self.set_timer(left)
-                    if self.set["farm_on"] and left > (150 if self.aim == "mine" or self.stages.rows else 210) and not self._farm_broken:
-                        self.side_farm()
-                        if self.reset_due():
-                            self.pause(max(1.0, buffer))
+                    if left is None or left < 90 or time.time() - getattr(self, "_timed", 0) > 420:  # we count along in between
+                        self._timed = time.time()
+                        self.set_timer(self.vis.read_timer(fr, title))
+                    todo = [i for i, t in enumerate(tabs) if not t.cleared and attempts.get(i, 0) < 3 and play[i % NUM_STAGES]]
+                    if not todo:
+                        self.set_finished(tabs)
+                        if self.extras(fr):
+                            continue
+                        self.farm_sync()
+                        left = self.timer_left()
+                        if left is None:
+                            left = self.clock_left()
+                            self.set_timer(left)
+                        if self.set["farm_on"] and left > (150 if self.aim == "mine" or self.stages.rows else 210) and not self._farm_broken:
+                            self.side_farm()
+                            if self.reset_due():
+                                self.pause(max(1.0, buffer))
+                                attempts.clear()
+                                self.tally = Tally()
+                            continue
+                        if self.wait_reset(tabs, buffer):
                             attempts.clear()
                             self.tally = Tally()
                         continue
-                    self.wait_reset(tabs, buffer)
-                    attempts.clear()
-                    self.tally = Tally()
-                    continue
-                i = todo[0]
-                attempts[i] = attempts.get(i, 0) + 1
-                self._dropped = False
-                self.play(i, tabs[i])
-                if self._dropped:
-                    attempts[i] -= 1
-                self.wait_challenge()
-                self.pause(1.0)
+                    i = todo[0]
+                    attempts[i] = attempts.get(i, 0) + 1
+                    self._dropped = False
+                    busy = i
+                    self.play(i, tabs[i])
+                    busy = None
+                    if self._dropped:
+                        attempts[i] -= 1
+                    self.wait_challenge()
+                    self.pause(1.0)
+                except Gone:
+                    if busy is not None:
+                        attempts[busy] -= 1  # not a fair try
+                        busy = None
+                    self.reopen()
         except Stopped:
+            self.scan_note = "You stopped it. Press the button to look again." if self.only_scan else ""
             self.log("Macro stopped.")
-            self.step("The macro stopped")
-            self.discord.send("Macro stopped", "You stopped it.", Discord.GOLD)
+            self.step(self._why or "The macro stopped", loud=bool(self._why))
+            self.discord.send("Macro stopped", self._why or "You stopped it.", Discord.GOLD)
+        except Enough:
+            why = "Your gold goal is reached" if self.set["stop_by"] == "goal" else "The time you picked is up"
+            self.log(why + ". Stopping by itself")
+            self.step(why + ". Stopping", loud=True)
+            self.discord.send("Stopped by itself", why + ". " + {"afk": "Your account goes to the AFK Chamber.", "close": "Roblox gets closed.", "stop": "Roblox stays open."}[self.set["stop_then"]], Discord.GREEN)
+            enough = True
         except pyautogui.FailSafeException:
             self.trouble("Stopped because the mouse touched a screen corner",
                          "Press START again, and leave the mouse alone while it runs.", True)
@@ -5547,12 +6179,17 @@ class App(tk.Tk):
                 if key in msg:
                     fix = text
             self.trouble(msg, fix, True)
+            self.scan_note = f"{msg}. {fix}" if self.only_scan else ""
         finally:
             self.awake(False)
+            self.extra = None
             t = self.tally
             if t.wins or t.lost:  # stopped halfway through a set
                 self.count("", t.wins, t.lost, time.time() - t.t0, t.items)
             self.ui(self.finished)
+            if enough and self.set["stop_then"] != "stop":
+                self.ending = True
+                threading.Thread(target=self.end_session, args=(self.set["stop_then"] == "afk", True), daemon=True).start()
 
     @staticmethod
     def easy_on_pc():
@@ -5566,11 +6203,11 @@ class App(tk.Tk):
                 pass
 
     @staticmethod
-    def awake(on):
-        """Keep the PC and its screen from sleeping while the macro runs."""
+    def awake(on, screen=True):
+        """Keep the PC (and its screen) from sleeping."""
         if IS_WIN:
             try:
-                ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(0x80000003 if on else 0x80000000))
+                ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint((0x80000003 if screen else 0x80000001) if on else 0x80000000))
             except Exception:
                 pass
 
