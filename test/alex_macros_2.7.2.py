@@ -35,9 +35,12 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.7.2", ["Best stage and Side farm don't get stuck on a page they don't know anymore: they close it and carry on.",
+             "Reads the menus better on 1080p and smaller screens.",
+             "Reports show the screen where it got stuck, so problems get fixed faster."]),
     ("2.7.1", ["Phone setup is much easier: press Open phone control on our Discord, copy the link, and the app connects by itself.",
              "You link once and it stays that way, also after End session.",
              "Open with my PC: the app starts asleep with Windows, so your phone always reaches it. Alerts, then Phone."]),
@@ -107,6 +110,7 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.7.2": "**Find my best stage** and **Side farm** could get stuck before they even opened the stage menu. They now close a page they don't know and carry on, and reports show exactly where it went wrong.",
     "2.7.1": "**Phone control is now easy to set up.** Go to the phone-control channel here, press **Open phone control** and copy the link. The app connects by itself, and it stays linked for good.",
     "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
            "It also collects your **free login rewards** and never spends anything.",
@@ -762,7 +766,7 @@ class Vision:
         if k < 1:
             g = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
         best = (0.0, 0, 0)
-        for size in np.arange(.80, 1.13, .04):
+        for size in np.arange(.72, 1.37, .04):  # on small screens the game draws its buttons bigger
             z = size * fr.h * k / 819
             t = cv2.resize(self._pay["pop_x"], None, fx=z, fy=z, interpolation=cv2.INTER_AREA if z < 1 else cv2.INTER_CUBIC)
             v, at = self._like(g, t)
@@ -804,7 +808,7 @@ class Vision:
             return "party"
         if has("choosestage"):
             return "end"
-        if has("tournament", "challenges"):
+        if sum(has(k) for k in ("tournament", "challenges", "legendstages", "raids", "progressivegamemode", "competitivegamemode", "rewardgamemode", "joinparty")) >= 3 and not has("chapters"):
             return "modes"
         if has("thissession") or has("stageboss") or has("close", "team", "ultimate"):
             return "panel"
@@ -1164,7 +1168,7 @@ class Vision:
         """Find a button by reading its label. Returns (x, y) or None."""
         want, others = self.BUTTONS[which]
         ws = self.words(fr)
-        if any(not any(t.endswith(o) for t, _, _ in ws) for o in others):
+        if any(not any(t.endswith(o) or (len(o) > 7 and self.near_word(t, o, .85)) for t, _, _ in ws) for o in others):
             return None
         for t, x, y in ws:
             if t == want or (len(t) == len(want) + 1 and t[1:] == want):  # an icon can be read as one extra letter
@@ -3098,6 +3102,8 @@ class App(tk.Tk):
                     b = io.BytesIO()
                     pic.save(b, "JPEG", quality=88)
                     z.writestr("game.jpg", b.getvalue())
+                if getattr(self, "_stuck_pic", None):  # what the game showed when it got stuck
+                    z.writestr("stuck.jpg", self._stuck_pic)
             for old in sorted(folder.glob("AlexMacros_report_*.zip"))[:-5]:
                 old.unlink(missing_ok=True)
             note = "Saved. Drop the newest file into a ticket."
@@ -4589,9 +4595,9 @@ class App(tk.Tk):
         own = getattr(self, "_own", None)
         if own and not self.small and self.running() and own[0] < x + w and own[0] + own[2] > x and own[1] < y + h and own[1] + own[3] > y:
             self._cover = getattr(self, "_cover", None) or time.time()
-            if time.time() - self._cover > 8:  # someone opened this window over the game: it hides the buttons
+            if time.time() - self._cover > 4:  # someone opened this window over the game: it hides the buttons
                 self._cover = None
-                self.log("This window was covering the game, so it moved out of the way")
+                self.log("This window was covering the game, so it moved out of the way. It can't read the menus behind itself")
                 self.ui(self.shrink if self.set["small"] else self.iconify)
                 time.sleep(0.8)
         else:
@@ -4889,6 +4895,35 @@ class App(tk.Tk):
     # moved to another device, kicked by the game, same account twice, banned: going back in by itself would be wrong
     STAY_OUT = {"264", "267", "268", "273", "600"}
 
+    def lost(self, fr, known=False):
+        """A screen that isn't in the list. Closes it if it can, and keeps a picture for the report. True if it clicked something."""
+        if known:
+            self._lost_at, self._lost_said = None, False
+            return False
+        now = time.time()
+        at = self._lost_at = getattr(self, "_lost_at", None) or now
+        if now - at > 14 and not getattr(self, "_lost_said", False):
+            self._lost_said = True
+            seen = " ".join(dict.fromkeys(t for t, _, _ in self.vis.words(fr) if len(t) > 2 and not t.isdigit()))[:220]
+            self.log("On a screen it doesn't know. Words on it: " + (seen or "none"))
+            try:
+                pic = Image.fromarray(fr.rgb)
+                pic.thumbnail((1920, 1080))
+                b = io.BytesIO()
+                pic.save(b, "JPEG", quality=85)
+                self._stuck_pic = b.getvalue()
+            except Exception:
+                pass
+        if now - at < 7 or now - getattr(self, "_lost_try", 0) < 6:
+            return False
+        self._lost_try = now
+        way = next(((x, y) for want in ("back", "close") for t, x, y in self.vis.words(fr) if t == want or t[1:] == want), None) or self.vis.find_x(fr)
+        if way:
+            self.log("Closing a page it doesn't know")
+            focus_window(self.need_rect()[0])
+            self.click(*way[:2])
+        return bool(way)
+
     def go_lobby(self, limit=150):
         """To the lobby from wherever the game is. Returns the screen it ended on: lobby, afk or None."""
         t0 = time.time()
@@ -4910,6 +4945,7 @@ class App(tk.Tk):
                 self.tap(fr, "back")
             elif self.kicked(self.vis.words(fr)):
                 raise Dropped()
+            self.lost(fr, at is not None)
             self.pause(1.6)
         return None
 
@@ -5282,6 +5318,7 @@ class App(tk.Tk):
             if not title and time.time() - t0 > 12 and time.time() - looked > 12:  # started in the middle of a match
                 looked = time.time()
                 at = self.vis.place(fr)
+                self.lost(fr, at is not None or self.kicked(self.vis.words(fr)))
                 busy = busy or (looked if at in ("match", "panel") else 0)
                 if at not in ("match", "panel"):
                     busy = 0
@@ -5685,7 +5722,7 @@ class App(tk.Tk):
         rows, n, t0, level = [], 0, time.time(), 2
         for mode in STAGES:
             if not self.open_stages(mode):
-                raise FarmError("couldn't open the stage menu")
+                raise FarmError("couldn't open the stage menu" + (", the game shows a page it doesn't know" if getattr(self, "_lost_said", False) else ""))
             if not self.until(lambda f: self.vis.stage_menu(f, STAGES[mode]["maps"]), 15, 1.0):  # noqa: B023
                 raise FarmError("couldn't read the stage menu")
             names = self.vis.new_maps(self.frame(), STAGES[mode]["maps"])
@@ -5816,12 +5853,18 @@ class App(tk.Tk):
 
     def open_stages(self, mode, limit=75):
         """Get to the Story or Legend menu from wherever the game is."""
-        t0 = time.time()
+        t0, was, self._lost_at = time.time(), 0, None
         while time.time() - t0 < limit:
             fr = self.frame()
             at = self.vis.place(fr)
             if at is None and self.kicked(self.vis.words(fr)):
                 raise Dropped()
+            if at != was:  # so a report shows where it got stuck
+                was = at
+                focus_window(self.need_rect()[0])
+                if self.only_scan and at:
+                    self.log(f"Opening the {mode} stages, now on: {at}")
+            self.lost(fr, at is not None)
             if at == mode:
                 return True
             if at in ("challenge", "Story", "Legend"):
@@ -6045,7 +6088,7 @@ class App(tk.Tk):
 
         def start():
             if not self.open_stages(job["farm_mode"]):
-                raise FarmError("couldn't open the stage menu")
+                raise FarmError("couldn't open the stage menu" + (", the game shows a page it doesn't know" if getattr(self, "_lost_said", False) else ""))
             if not self.pick_stage():
                 raise FarmError("couldn't pick that stage. It may still be locked in your game")
             if not self.enter_stage():
