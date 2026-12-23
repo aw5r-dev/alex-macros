@@ -35,10 +35,10 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.8"
+VERSION = "2.8.1"
 # newest first; shown inside the app after an update
 CHANGES = [
-    ("2.8", ["Collects your finished quests, missions and free Battlepass rewards by itself, with Trait Crystals in them.",
+    ("2.8.1", ["Collects your finished quests, missions and free Battlepass rewards by itself, with Trait Crystals in them.",
              "It only presses a green Claim All. It never buys or spends anything.",
              "Farming all day? It goes to the lobby now and then, so quest rewards don\'t run out."]),
     ("2.7.2", ["Best stage and Side farm don't get stuck on a page they don't know anymore: they close it and carry on.",
@@ -113,7 +113,7 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
-    "2.8": "It now picks up your **finished quests, missions and free Battlepass rewards** by itself, and those have Trait Crystals in them. It only presses the green Claim All and never spends anything. You can switch it off in Settings > More.",
+    "2.8.1": "It now picks up your **finished quests, missions and free Battlepass rewards** by itself, and those have Trait Crystals in them. It only presses the green Claim All and never spends anything. You can switch it off in Settings > More.",
     "2.7.2": "**Find my best stage** and **Side farm** could get stuck before they even opened the stage menu. They now close a page they don't know and carry on, and reports show exactly where it went wrong.",
     "2.7.1": "**Phone control is now easy to set up.** Go to the phone-control channel here, press **Open phone control** and copy the link. The app connects by itself, and it stays linked for good.",
     "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
@@ -5161,7 +5161,7 @@ class App(tk.Tk):
             did = True
             self.log(f"Looking for free rewards: {name}")
             self.set_screen(f"Collecting: {name}")
-            self.click(icon[0], icon[1] - .02 * fr.h)
+            self.click(*icon)  # on its name: the player list can hang over the top half of the Battlepass button
             here = lambda f: any(near(t, p, .84) for p in proof for t, _, _ in self.vis.words(f))  # noqa: B023,E731
             if not self.until(here, 8, 1.0):
                 self.close_popup(self.frame())
