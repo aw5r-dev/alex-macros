@@ -30,10 +30,10 @@ jobs:
       - name: Build
         run: |
           python -m pip install -q --upgrade pip
-          python -m pip install -q pyautogui pillow numpy opencv-python-headless pynput rapidocr-onnxruntime pyinstaller pyobjc-framework-Quartz pyobjc-framework-Cocoa
+          python -m pip install -q pyautogui pillow numpy opencv-python-headless pynput rapidocr-onnxruntime pyinstaller pyobjc-framework-Quartz pyobjc-framework-Cocoa certifi
           cd mac && mkdir -p out
           python -m PyInstaller --noconfirm --windowed --name "Alex Macros" --icon alex.icns --osx-bundle-identifier com.alexmacros.app \
-            --collect-all rapidocr_onnxruntime --exclude-module onnxruntime.transformers --exclude-module onnxruntime.quantization --exclude-module onnxruntime.tools \
+            --collect-all rapidocr_onnxruntime --collect-data certifi --hidden-import certifi --exclude-module onnxruntime.transformers --exclude-module onnxruntime.quantization --exclude-module onnxruntime.tools \
             --exclude-module matplotlib --exclude-module IPython --hidden-import alex_macros --hidden-import Quartz --hidden-import AppKit \
             --hidden-import PIL._tkinter_finder --hidden-import pynput.keyboard._darwin --hidden-import pynput.mouse._darwin \
             --hidden-import sqlite3 --hidden-import csv --hidden-import zipfile --hidden-import webbrowser --hidden-import wave --hidden-import statistics --hidden-import colorsys \
@@ -44,12 +44,19 @@ jobs:
           "dist/Alex Macros.app/Contents/MacOS/Alex Macros" --selftest 2>&1 | tee out/check_${{ matrix.chip }}.txt
           grep -q "SELFTEST OK" out/check_${{ matrix.chip }}.txt
           codesign --verify --deep --strict "dist/Alex Macros.app" && echo "signature complete" >> out/check_${{ matrix.chip }}.txt
-          open "dist/Alex Macros.app" && sleep 25
+          # like a player's Mac: without the certificates that came with this machine's Python
+          for f in $(python -c "import ssl; p=ssl.get_default_verify_paths(); print(p.openssl_cafile, p.openssl_capath)"); do [ -e "$f" ] && sudo mv "$f" "$f.away" || true; done
+          python -c "import urllib.request; urllib.request.urlopen('https://github.com')" > /dev/null 2>&1 && echo "note: Python here still trusts sites" >> out/check_${{ matrix.chip }}.txt || echo "Python here trusts no site, like on a player's Mac" >> out/check_${{ matrix.chip }}.txt
+          env -u SSL_CERT_FILE open "dist/Alex Macros.app" && sleep 45
+          ls "$HOME/Library/Application Support/AlexMacros/versions" | tee -a out/check_${{ matrix.chip }}.txt
+          cat "$HOME/Library/Application Support/AlexMacros/versions/state.json" >> out/check_${{ matrix.chip }}.txt || true; echo >> out/check_${{ matrix.chip }}.txt
+          ls "$HOME/Library/Application Support/AlexMacros/versions" | grep -q "alex_macros_3"
           pgrep -f "Alex Macros.app" > /dev/null && echo "opens and stays open on $(sw_vers -productVersion) $(uname -m)" >> out/check_${{ matrix.chip }}.txt
           screencapture -x out/look_${{ matrix.chip }}.png || true
           pkill -f "Alex Macros.app" || true
       - name: Pack and put it under Releases
         run: |
+          for f in $(python -c "import ssl; p=ssl.get_default_verify_paths(); print(p.openssl_cafile, p.openssl_capath)"); do [ -e "$f.away" ] && sudo mv "$f.away" "$f" || true; done
           cd mac && mkdir dmg && cp -R "dist/Alex Macros.app" dmg/ && ln -s /Applications dmg/Applications
           hdiutil create -volname "Alex Macros" -srcfolder dmg -ov -format UDZO "out/Alex_Macros_Mac_${{ matrix.chip }}.dmg" > /dev/null
           cd out && shasum -a 256 *.dmg | tee -a check_${{ matrix.chip }}.txt; stat -f "%z bytes" *.dmg | tee -a check_${{ matrix.chip }}.txt

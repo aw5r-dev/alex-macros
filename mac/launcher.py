@@ -17,6 +17,12 @@ from pathlib import Path
 
 if sys.platform == "darwin":  # where a Mac keeps such things
     os.environ.setdefault("APPDATA", str(Path.home() / "Library" / "Application Support"))
+    try:  # Python has no list of trusted sites of its own on a Mac, so the app brings one
+        import certifi
+        os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    except Exception:
+        if os.path.exists("/etc/ssl/cert.pem"):
+            os.environ.setdefault("SSL_CERT_FILE", "/etc/ssl/cert.pem")
 
 BASE = "https://raw.githubusercontent.com/aw5r-dev/alex-macros/main"
 PUBLIC_KEY = "903a57b0a56fd2a6f3cefe70d3e90ad2f12090194e7ccee48ac48127a343bda3"  # only updates signed with the matching private key are run
