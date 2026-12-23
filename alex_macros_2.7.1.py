@@ -35,9 +35,12 @@ from pynput import keyboard
 
 IS_WIN = os.name == "nt"
 
-VERSION = "2.6.1"
+VERSION = "2.7.1"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("2.7.1", ["Phone setup is much easier: press Open phone control on our Discord, copy the link, and the app connects by itself.",
+             "You link once and it stays that way, also after End session.",
+             "Open with my PC: the app starts asleep with Windows, so your phone always reaches it. Alerts, then Phone."]),
     ("2.6.1", ["Side farm for an item: pick Trait Crystals, Ramen and more. It finds the best stage and knows the daily limit.",
              "Collects your free login rewards. It never spends anything.",
              "START works in the middle of a match too."]),
@@ -104,6 +107,7 @@ THENS = {"afk": "AFK Chamber", "close": "Close Roblox", "stop": "Just stop"}
 EXTRA = {"daily": "Daily Challenge", "weekly": "Weekly Challenge"}
 # a longer text per version, shown by the Discord bot when it announces the update
 DETAILS = {
+    "2.7.1": "**Phone control is now easy to set up.** Go to the phone-control channel here, press **Open phone control** and copy the link. The app connects by itself, and it stays linked for good.",
     "2.6.1": "New in Side farm: **An item**. Pick what you need, like Trait Crystals, and it finds the best stage for it. When you have the most for one day, it farms gold until the next day. "
            "It also collects your **free login rewards** and never spends anything.",
     "2.5": "**Daily and Weekly Challenges** play by themselves now, and the weekly alone pays 10,000 gems. If Roblox crashes, the app opens it again. "
@@ -245,6 +249,27 @@ def game_key(name, seconds=.12):
 
 def open_link(link):
     os.startfile(link)
+
+
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def with_windows(on=None):
+    """Does this app open with Windows? on: switch it."""
+    import sys
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, "AlexMacros", 0, winreg.REG_SZ, f'"{sys.executable}" --asleep')
+        elif on is not None:
+            try:
+                winreg.DeleteValue(k, "AlexMacros")
+            except FileNotFoundError:
+                pass
+        try:
+            return sys.executable.lower() in winreg.QueryValueEx(k, "AlexMacros")[0].lower()
+        except FileNotFoundError:
+            return False
 
 
 def close_roblox():
@@ -1825,7 +1850,7 @@ class Phone:
     """Buttons on the player's phone. The Discord bot writes what was pressed into one message in a private channel;
     this reads that message every few seconds, does it, and writes back how things are going."""
     URL = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,22}/[\w-]{30,120}/messages/\d{15,22}$")
-    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|item|off)|(?:end|nap)-(?:close|afk)|stop_by-(?:off|goal|[ht]\d{1,2})|stop_then-(?:afk|close|stop)):([0-9a-f]{8})`")
+    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|item|off)|(?:end|nap|quit)-(?:close|afk)|stop_by-(?:off|goal|[ht]\d{1,2})|stop_then-(?:afk|close|stop)):([0-9a-f]{8})`")
 
     def __init__(self, app):
         self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
@@ -1945,12 +1970,12 @@ class Phone:
             return "It is ending your session. That can take a minute or two.", None
         if what.startswith("stop_"):
             return self.auto(*what.split("-")), None
-        if what.startswith(("end-", "nap-")):
-            if what[4:] == "afk" and pc_locked():
+        if what.startswith(("end-", "nap-", "quit-")):
+            if what.endswith("afk") and pc_locked():
                 return "Your PC is on the lock screen, so it can't walk to the AFK Chamber. Nothing was closed.", None
             a.ending = True
             a.log("Ending the session from your phone")
-            threading.Thread(target=a.end_session, args=(what[4:] == "afk", what[:3] == "nap"), daemon=True).start()
+            threading.Thread(target=a.end_session, args=(what.endswith("afk"), what[:3] == "nap", what[:4] == "quit"), daemon=True).start()
             return "Ending your session. The last steps show up here.", None
         if what in ("start", "stop"):
             if what == "stop" and a.opening:
@@ -2066,13 +2091,17 @@ class Phone:
         c = self.card()
         return re.sub(r"\d+:\d\d", "", c["title"] + c["description"]) + str(c["fields"])
 
-    def finish(self):
-        """Everything is done: send what is left, ask the bot to remove the channel, and forget the link."""
+    def flush(self):
+        """Wait until every step is on the phone."""
         t0 = time.time()
         while not self.notes.empty() and time.time() - t0 < 25:
             self.wake.set()
             time.sleep(.3)
         time.sleep(2.0)
+
+    def finish(self):
+        """Everything is done: send what is left, ask the bot to remove the channel, and forget the link."""
+        self.flush()
         link, self.app.set["phone"], self.app.set["phone_old"] = self.link(), "", []
         try:
             self.call("POST", {"content": "`phone:done`", "allowed_mentions": {"parse": []}, "flags": 4096}, url=link.split("/messages/")[0] + "?wait=true")
@@ -2877,7 +2906,7 @@ class App(tk.Tk):
         self.discord = Discord(self.set, self.log)
         self.opening = self.ending = self.napping = False
         self.extra, self._goal_hit, self._stop_at, self._farm_now, self._why = None, False, None, None, None
-        self.only_scan, self.scan_note = False, ""
+        self.only_scan, self.scan_note, self._clip = False, "", None
         self.phone = Phone(self)
 
         # what the window shows
@@ -2928,8 +2957,16 @@ class App(tk.Tk):
             self.log(n)
         if WORKS:
             self.after(700, WORKS)
-        if self.set["seen"] != VERSION:
+        if "--asleep" in __import__("sys").argv:  # opened by Windows: out of the way, waiting for the phone
+            self.napping = True
+            self.after(1200, self.iconify)
+        elif self.set["seen"] != VERSION:
             self.after(900, self.show_news)
+        self.boot = False
+        try:
+            self.boot = IS_WIN and with_windows()
+        except Exception:
+            pass
 
     def show_news(self):
         self.open_page("news" if self.set["seen"] else "setup")
@@ -3380,7 +3417,7 @@ class App(tk.Tk):
 
     def make_sheet(self):
         S, hot = self.S, self.hot
-        key = (self.page, hot, json.dumps(self.set), self.scan_note, self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
+        key = (self.page, hot, json.dumps(self.set), self.boot, self.scan_note, self.period, self.tab, self.scene.theme, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines), self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto))
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -3441,7 +3478,7 @@ class App(tk.Tk):
             for i, lab in enumerate(("Messages", "Phone")):
                 button(f"btab{i}", 206 + i * 95, 43, 206 + i * 95 + 91, 73, lab, self.btab == i)
             if self.btab:
-                self.phone_page(d, button)
+                self.phone_page(d, H, button)
             else:
                 self.alerts_page(d, H, button)
         elif self.page == "news":
@@ -3609,28 +3646,44 @@ class App(tk.Tk):
         d.ellipse([(x - 11) * S, 412 * S, (x + 11) * S, 434 * S], fill=CREAM + (255,))
         H["pics"] = (300, 405, 396, 441)
 
-    def phone_page(self, d, button):
-        S, link = self.S, self.set["phone"]
-        for i, ln in enumerate(self.wrap("Start, stop, switch the side farm and see your game from your phone, through our Discord.", 13.5, 364)[:2]):
-            self.text(d, 28, 98 + i * 18, ln, 13.5, SOFT, anchor="lm", shadow=False)
-        steps = (("1. Get your link", "On our Discord, type /phone in bot-commands.", "server", "Open Discord"),
-                 ("2. Paste it here", "Copy the link the bot shows only to you.", "phone", "Replace link" if link else "Paste link"))
-        for i, (t, sub, name, lab) in enumerate(steps):
-            y = 146 + i * 90
-            self.text(d, 28, y, t, 17, CREAM, anchor="lm", shadow=False)
-            self.text(d, 28, y + 20, sub, 12.5, SOFT, anchor="lm", shadow=False)
-            button(name, 28, y + 34, 206, y + 68, lab, name == "phone" and not link)
-        if link:
-            button("unphone", 214, 270, 392, 304, "Unlink")
-        d.rounded_rectangle([28 * S, 326 * S, 392 * S, 452 * S], radius=14 * S, fill=(*BOX, 255))
-        ok = self.phone.ok
-        head = "Not linked yet" if not link else "Linked and working" if ok else "This link no longer works" if ok is False else "Linking"
-        self.text(d, 44, 346, self.note or head, 14, GOLD, anchor="lm", shadow=False)
-        tip = ("Your buttons are waiting in your private channel on Discord. They work while this app is open and your PC is on." if link and ok else
-               "Type /phone again on our Discord and paste the new link." if link and ok is False else
-               "Keep the link to yourself. Only you can press the buttons, and nobody else sees your channel except server admins.")
-        for i, ln in enumerate(self.wrap(tip, 12.5, 334)[:4]):
-            self.text(d, 44, 370 + i * 17, ln, 12.5, SOFT, anchor="lm", shadow=False)
+    def phone_page(self, d, H, button):
+        S, link, ok = self.S, self.set["phone"], self.phone.ok
+        if link and ok is not False:
+            d.rounded_rectangle([28 * S, 92 * S, 392 * S, 226 * S], radius=16 * S, fill=(*BOX, 255))
+            d.ellipse([46 * S, 112 * S, 96 * S, 162 * S], fill=(63, 192, 124, 255) if ok else (*OFF, 255))
+            if ok:
+                d.line([(59 * S, 138 * S), (68 * S, 147 * S), (84 * S, 127 * S)], fill=(255, 255, 255, 255), width=max(3, int(5 * S)), joint="curve")
+            else:
+                self.text(d, 71, 135, "…", 24, CREAM, shadow=False)
+            self.text(d, 112, 126, "Your phone is linked" if ok else "Linking", 20, CREAM, "f_num", "lm", False)
+            self.text(d, 112, 149, "It stays linked. You never do this again." if ok else "One moment", 12.5, SOFT, anchor="lm", shadow=False)
+            for i, ln in enumerate(self.wrap("Your buttons are in your private channel on our Discord. They work while this app is open or asleep and your PC is on.", 12.5, 334)[:3]):
+                self.text(d, 44, 184 + i * 16, ln, 12.5, SOFT, anchor="lm", shadow=False)
+            self.text(d, 28, 258, "Open with my PC", 16, CREAM, anchor="lm", shadow=False)
+            self.text(d, 28, 277, "Starts asleep, so your phone always reaches it", 12, SOFT, anchor="lm", shadow=False)
+            on = self.boot
+            d.rounded_rectangle([336 * S, 253 * S, 392 * S, 281 * S], radius=14 * S, fill=(*ACC, 255) if on else (*OFF, 255))
+            x = 378 if on else 350
+            d.ellipse([(x - 11) * S, 256 * S, (x + 11) * S, 278 * S], fill=CREAM + (255,))
+            H["boot"] = (300, 248, 396, 286)
+            button("server", 28, 312, 206, 346, "Open Discord")
+            button("unphone", 214, 312, 392, 346, "Unlink this PC")
+            for i, ln in enumerate(self.wrap(self.note or "Want a new link? Press Open phone control on Discord again, then New link.", 12.5, 364)[:2]):
+                self.text(d, 28, 374 + i * 17, ln, 12.5, GOLD if self.note else SOFT, anchor="lm", shadow=False)
+            return
+        self.text(d, 28, 98, "This link no longer works. Get a new one:" if link else "Start, stop and watch it from your phone. Set up once:", 13.5, GOLD if link else SOFT, anchor="lm", shadow=False)
+        steps = (("Press Open phone control", "On our Discord, in #phone-control"), ("Copy the link", "The bot shows it only to you"), ("Come back to this window", "The app sees the link and connects by itself"))
+        for i, (t, sub) in enumerate(steps):
+            y = 118 + i * 66
+            d.rounded_rectangle([28 * S, y * S, 392 * S, (y + 58) * S], radius=14 * S, fill=(*BOX, 255))
+            d.ellipse([42 * S, (y + 13) * S, 74 * S, (y + 45) * S], fill=(*ACC, 255))
+            self.text(d, 58, y + 29, str(i + 1), 17, CREAM, "f_num", shadow=False)
+            self.text(d, 88, y + 21, t, 16.5, CREAM, anchor="lm", shadow=False)
+            self.text(d, 88, y + 41, sub, 12.5, SOFT, anchor="lm", shadow=False)
+        button("server", 28, 326, 262, 366, "Open Discord", True)
+        button("phone", 270, 326, 392, 366, "Paste link")
+        for i, ln in enumerate(self.wrap(self.note or "Keep the link to yourself. Only you can press the buttons, and nobody else sees your channel except server admins.", 12.5, 364)[:3]):
+            self.text(d, 28, 394 + i * 17, ln, 12.5, GOLD if self.note else SOFT, anchor="lm", shadow=False)
 
     def setup_page(self, d, button):
         S, k = self.S, self.look
@@ -4147,6 +4200,14 @@ class App(tk.Tk):
             self.btab, self.note = int(n[4:]), ""
         elif n in ("hook", "uid", "phone"):
             self.paste_discord(n)
+        elif n == "boot":
+            try:
+                if not getattr(__import__("sys"), "frozen", False):
+                    raise OSError("not the app")
+                self.boot = with_windows(not self.boot)
+                self.note = ""
+            except Exception:
+                self.note = "Windows didn't allow that"
         elif n == "unphone":
             self.set["phone"], self.phone.ok, self.note = "", None, ""
             self.save_settings()
@@ -4185,6 +4246,39 @@ class App(tk.Tk):
             self.copied = time.time() + 2
             self.after(2100, lambda: setattr(self, "sheet_key", None))
 
+    def use_link(self, t):
+        self.set["phone"], self.phone.ok, self.phone.told, self.phone.at, self.note = t, None, None, 0.0, ""
+        self.set["phone_old"], self.phone.steps, self.phone.last, self.phone.pic = [], [], None, False
+        self.phone.note("Linked to your PC. Press Start whenever you want")
+        self.phone.wake.set()
+        self.log("Phone linked")
+
+    def look_for_link(self):
+        """You copied your phone link on Discord and came back to this window: link it. Anything else you copied is left alone."""
+        if IS_WIN:
+            n = user32.GetClipboardSequenceNumber()
+            if n == self._clip:
+                return
+            first, self._clip = self._clip is None, n
+        else:
+            first = False
+        try:
+            t = self.clipboard_get()
+        except Exception:
+            return
+        t = t.strip("`<> \r\n") if len(t) < 400 else ""
+        if not Phone.URL.match(t) or (first and self.set["phone"]):
+            return
+        if t.split("/messages/")[0] == self.set["phone"].split("/messages/")[0]:
+            return  # this one is already in use
+        self.use_link(t)
+        self.save_settings()
+        self.clipboard_clear()  # it is a private link, so it doesn't stay in the clipboard
+        self._clip = user32.GetClipboardSequenceNumber() if IS_WIN else None
+        self.open_page("bell")
+        self.btab = 1
+        self.chime("done")
+
     def paste_discord(self, what):
         try:
             t = self.clipboard_get().strip()
@@ -4198,11 +4292,9 @@ class App(tk.Tk):
         elif what == "phone":
             t = t.strip("`<> \n")
             if Phone.URL.match(t):
-                self.set["phone"], self.phone.ok, self.phone.told, self.phone.at, self.note = t, None, None, 0.0, ""
-                self.set["phone_old"], self.phone.steps, self.phone.last, self.phone.pic = [], [], None, False
-                self.phone.wake.set()
+                self.use_link(t)
             else:
-                self.note = "That isn't a phone link. Type /phone first."
+                self.note = "No phone link copied yet. Press Open phone control on our Discord first."
         else:
             t = t.strip("<@!>")
             if Discord.USER.match(t):
@@ -4402,6 +4494,8 @@ class App(tk.Tk):
                 self.winfo_rootx(), self.winfo_rooty(), self.winfo_width(), self.winfo_height())
             if self._own and getattr(self, "fixes", 0) < 6:
                 self.borderless()
+            if self._own and not self.running() and not self.small and not self.opening:
+                self.look_for_link()
         except Exception:
             self._own = None
         self.after(300, self.tick)
@@ -4488,6 +4582,8 @@ class App(tk.Tk):
 
     def grab_game(self):
         """Picture of the game. If the Roblox window comes out black, switch to the whole screen."""
+        if getattr(self, "_force_screen", False) and time.time() - self._force_screen > 60:
+            self._force_screen, self._black = False, time.time() - 6  # is the window picture fine again?
         rect = self.need_rect()
         _, x, y, w, h = rect
         own = getattr(self, "_own", None)
@@ -4501,8 +4597,13 @@ class App(tk.Tk):
         else:
             self._cover = None
         fr = self.shot(x, y, w, h)
-        if rect[0] is not None and float(fr.gray.mean()) < 3.0:
-            self._force_screen = True
+        dark, self._black = rect[0] is not None and float(fr.gray.mean()) < 3.0, getattr(self, "_black", None)
+        if not dark:
+            self._black = None if rect[0] is not None else self._black
+        elif not self._black:
+            self._black = time.time()  # the game fades to black while it loads: that passes
+        if dark and time.time() - self._black > 8:
+            self._force_screen = time.time()
             self.log("The Roblox window picture was black - using the whole screen instead.")
             _, x, y, w, h = self.screen_rect()
             fr = self.shot(x, y, w, h)
@@ -4583,7 +4684,7 @@ class App(tk.Tk):
         self.worker.start()
 
     def finished(self):
-        self.mode, self.current, self.phase = "idle", None, ""
+        self.mode, self.current, self.phase, self._force_screen = "idle", None, "", False
         self.grow()
         self.deiconify()
         self.lift()
@@ -4856,7 +4957,7 @@ class App(tk.Tk):
             self.pause(.35)
         return False
 
-    def end_session(self, afk, nap=False):
+    def end_session(self, afk, nap=False, keep=False):
         """Stop the macro, then close the game or leave the player in the AFK Chamber. After that this app closes,
         or (nap) stays in the background so the phone can start it again."""
         done = "The app is asleep. Press Start whenever you want" if nap else "Closing the app"
@@ -4903,7 +5004,10 @@ class App(tk.Tk):
                 self.napping = True
                 self.ui(self.awake, True, False)  # the PC stays on, or the phone couldn't reach it
                 return
-            self.phone.finish()
+            if keep:  # close, but stay linked for next time
+                self.phone.flush()
+            else:
+                self.phone.finish()
             self.ui(self.on_close)
         finally:
             self.ending = False
