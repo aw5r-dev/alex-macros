@@ -1,0 +1,5 @@
+SELFTEST OK: (resetsin 12:34)
+signature complete
+opens and stays open on 15.8.3 x86_64
+3f82e7c9e0ef1c1609cccd7ba357b4cba9e39d41906d91476121588b9825cbc5  Alex_Macros_Mac_Intel.dmg
+127299475 bytes
