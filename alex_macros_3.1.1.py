@@ -39,7 +39,7 @@ from pynput import keyboard
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 
-VERSION = "3.1"
+VERSION = "3.1.1"
 # newest first; shown inside the app after an update
 CHANGES = [
     ("3.0", ["Team brain: it reads your units, puts the fastest team on for every stage, and learns from every match.",
@@ -7772,8 +7772,10 @@ class App(tk.Tk):
             self._changed_said = True
             self.trouble("Anime Incursion looks different from what the app knows",
                          "The game has most likely had an update. Close Alex Macros and open it again so it can update itself, and watch the announcements channel for a new version. "
-                         "Until then the app won't click on its own here, so it doesn't press the wrong thing.")
-            self._trouble = None
+                         "The macro stopped so it doesn't press the wrong thing.", True)
+            self._why = "The game looks different, most likely an update, so the macro stopped"
+            self.stop_evt.set()
+            raise Stopped()
 
     def guard_ok(self, key):
         """A screen that was failing reads fine again: forget it."""
@@ -8254,6 +8256,7 @@ class App(tk.Tk):
             title = self.vis.challenge(fr)
             if title:
                 self.all_good()
+                self.guard_ok("challenge")
                 self._mid_match = False
                 return fr, title
             if time.time() - t0 > 75 and time.time() - asked > 60:
@@ -8922,7 +8925,7 @@ class App(tk.Tk):
                     + f"\n\nFarming time left: {when}. I farm the quickest things first." if miss or short_gold else f"Everything for **{target}** is ready to go.")
             self.log(f"Evolve plan for {target}: needs {parts}; about {hrs:.1f} hours")
             self.step(f"Plan: evolve {base} into {target}. {('~' + when) if (miss or short_gold) else 'ready'}", loud=True)
-            self.discord.send(f"Plan: evolve {target}", text, Discord.BLUE)
+            self.discord.send(f"Plan: evolve {target}", text, Discord.GOLD)
         if self._need:
             item, n = self._need
             self.log(f"Evolve {target}: {n} more {item} to go, about {evo_hours(target, items):.1f} hours in all")
@@ -9452,6 +9455,7 @@ class App(tk.Tk):
                     self.log(f"Opening the {mode} stages, now on: {at}")
             self.lost(fr, at is not None)
             if at == mode:
+                self.guard_ok("stages")
                 return True
             if at in ("challenge", "Story", "Legend"):
                 ws = self.vis.words(fr)
@@ -9836,6 +9840,7 @@ class App(tk.Tk):
         self._trouble = None
         self._farm_broken = False
         self._rejoins, self._box = [], 0
+        self._miss, self._changed_said = {}, False
         self._had, self._why, self._goal_hit, self._chamber_no, self._extra_wait, self._extra_tries, enough = False, None, False, 0, {}, {}, False
         self.plan_stop()
         self._farm_now = None
