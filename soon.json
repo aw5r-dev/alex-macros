@@ -1,0 +1,36 @@
+{
+ "n": 1798133069,
+ "for": "3.2",
+ "release": 1798326000,
+ "steps": [
+  [
+   "The new start screen where you pick your game",
+   "done"
+  ],
+  [
+   "Reads your units and their upgrades",
+   "done"
+  ],
+  [
+   "Places and upgrades in the right order",
+   "done"
+  ],
+  [
+   "Pizza Place: won twice on Nightmare, all by itself",
+   "done"
+  ],
+  [
+   "Royal Clash, Graveyard, Snowed In and Happy Home: testing them now",
+   "now"
+  ],
+  [
+   "Our testers try it first",
+   "next"
+  ],
+  [
+   "Out for everyone",
+   "next"
+  ]
+ ],
+ "sig": "a8e672238052cabf273f7df7bca47a73bf67fcf69d44c690fecfb4bc3a0867dc1f8e6f236b8aeb7241f52ad9dbe2f3ddd084f5e00202b55847c5c4bf18a0f403"
+}
