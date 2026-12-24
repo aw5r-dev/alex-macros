@@ -39,7 +39,7 @@ from pynput import keyboard
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 
-VERSION = "3.0"
+VERSION = "3.1"
 # newest first; shown inside the app after an update
 CHANGES = [
     ("3.0", ["Team brain: it reads your units, puts the fastest team on for every stage, and learns from every match.",
@@ -7762,6 +7762,25 @@ class App(tk.Tk):
             self.discord.send(title, "**What to do:** " + fix + ("\n\nThe macro has stopped." if stopped else
                               "\n\nThe macro is still on and carries on by itself after that."), Discord.RED, ping=True)
 
+    def guard_miss(self, key):
+        """A core game screen couldn't be read. If several different ones fail in one session, the game has
+        probably changed, so say so clearly and once, instead of guessing at where to click."""
+        c = self.__dict__.setdefault("_miss", {})
+        c[key] = c.get(key, 0) + 1
+        hit = {k for k, n in c.items() if n >= 4}  # each has to fail a few times: a loading screen or popup doesn't count
+        if len(hit) >= 2 and not getattr(self, "_changed_said", False):
+            self._changed_said = True
+            self.trouble("Anime Incursion looks different from what the app knows",
+                         "The game has most likely had an update. Close Alex Macros and open it again so it can update itself, and watch the announcements channel for a new version. "
+                         "Until then the app won't click on its own here, so it doesn't press the wrong thing.")
+            self._trouble = None
+
+    def guard_ok(self, key):
+        """A screen that was failing reads fine again: forget it."""
+        c = self.__dict__.get("_miss")
+        if c and key in c:
+            c[key] = 0
+
     def all_good(self):
         if getattr(self, "_trouble", None):
             self._trouble = None
@@ -8148,6 +8167,7 @@ class App(tk.Tk):
         elif self.kicked(self.vis.words(fr)):
             self.trouble("Roblox disconnected you", "Read the message in the game, then join Anime Incursion again.")
         else:
+            self.guard_miss("challenge")
             self.trouble("The macro can't find the Challenge screen",
                          "Go to the lobby or open Challenge Stages, and make sure nothing covers the game.")
 
@@ -8888,6 +8908,21 @@ class App(tk.Tk):
             items = self.brain.items
         self._need = evo_next(target, items)
         rows, crafts = evo_needs(target, items)
+        self._planned = getattr(self, "_planned", set())
+        if target not in self._planned:
+            self._planned.add(target)
+            miss = [r for r in rows if r["have"] < r["need"] and r["item"] != "Gold" and r["how"] in ("farm", "craft")]
+            gold = next((r for r in rows if r["item"] == "Gold"), None)
+            hrs = evo_hours(target, items)
+            base = AWAKEN[target][0]
+            parts = ", ".join(f"{r['need'] - r['have']} {r['item']}" for r in sorted(miss, key=lambda r: -(r['need'] - r['have']))[:8]) or "nothing"
+            when = "about an hour" if hrs < 1.5 else f"about {round(hrs)} hours" if hrs < 20 else f"a day or two ({round(hrs)} hours of farming)"
+            short_gold = gold and gold["have"] < gold["need"]
+            text = (f"Turning **{base}** into **{target}**.\n\nStill needed: {parts}." + (f"\nGold: {gold['need'] - gold['have']:,} more." if short_gold else "")
+                    + f"\n\nFarming time left: {when}. I farm the quickest things first." if miss or short_gold else f"Everything for **{target}** is ready to go.")
+            self.log(f"Evolve plan for {target}: needs {parts}; about {hrs:.1f} hours")
+            self.step(f"Plan: evolve {base} into {target}. {('~' + when) if (miss or short_gold) else 'ready'}", loud=True)
+            self.discord.send(f"Plan: evolve {target}", text, Discord.BLUE)
         if self._need:
             item, n = self._need
             self.log(f"Evolve {target}: {n} more {item} to go, about {evo_hours(target, items):.1f} hours in all")
@@ -9249,6 +9284,7 @@ class App(tk.Tk):
         rows, n, t0, level = [], 0, time.time(), 2
         for mode in STAGES:
             if not self.open_stages(mode):
+                self.guard_miss("stages")
                 raise FarmError("couldn't open the stage menu" + (", the game shows a page it doesn't know" if getattr(self, "_lost_said", False) else ""))
             if not self.until(lambda f: self.vis.stage_menu(f, STAGES[mode]["maps"]), 15, 1.0):  # noqa: B023
                 raise FarmError("couldn't read the stage menu")
@@ -9644,6 +9680,7 @@ class App(tk.Tk):
 
         def start():
             if not self.open_stages(job["farm_mode"]):
+                self.guard_miss("stages")
                 raise FarmError("couldn't open the stage menu" + (", the game shows a page it doesn't know" if getattr(self, "_lost_said", False) else ""))
             if not self.pick_stage():
                 raise FarmError("couldn't pick that stage. It may still be locked in your game")
@@ -9836,10 +9873,12 @@ class App(tk.Tk):
                         self.log("Selecting the Half-Hourly Challenge.")
                         self.half_hourly(title, fr)
                         if misreads >= 6:
+                            self.guard_miss("tabs")
                             raise RuntimeError("Can't read the chapter tabs on this screen.")
                         self.pause(1.0)
                         continue
                     misreads = 0
+                    self.guard_ok("tabs")
                     self.set_stars(tabs)
                     left = self.timer_left()
                     if left is None or left < 90 or time.time() - getattr(self, "_timed", 0) > 420:  # we count along in between
