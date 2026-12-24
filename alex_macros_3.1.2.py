@@ -39,9 +39,10 @@ from pynput import keyboard
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 
-VERSION = "3.1.1"
+VERSION = "3.1.2"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("3.1.2", ["Easier on your PC: Discord voice no longer has to fight the app for the processor.", "It no longer listens to your keyboard to catch F8, so push-to-talk is never delayed.", "Fixed: an evolve goal could stop with an error on the first START."]),
     ("3.0", ["Team brain: it reads your units, puts the fastest team on for every stage, and learns from every match.",
              "Evolve: pick a unit. It farms what is missing, crafts it and evolves the unit. It asks you before it uses anything.",
              "Plan: you choose what START does. The half-hourly challenges, one evolution, gold, or everything.",
@@ -607,7 +608,22 @@ def get_ocr():
     with _OCR_LOCK:
         if _OCR is None:
             try:
+                import sys
+                import onnxruntime as ort
                 from rapidocr_onnxruntime import RapidOCR
+                real = ort.InferenceSession
+
+                def calm(*a, **k):
+                    o = k.get("sess_options") or next((v for v in a if isinstance(v, ort.SessionOptions)), None)
+                    if o is not None:
+                        o.intra_op_num_threads = max(2, min(4, (os.cpu_count() or 4) // 3))
+                        o.inter_op_num_threads = 1
+                        o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                    return real(*a, **k)
+
+                for n, m in list(sys.modules.items()):
+                    if n.startswith("rapidocr_onnxruntime") and getattr(m, "InferenceSession", None) is real:
+                        m.InferenceSession = calm
                 _OCR = RapidOCR()
             except Exception:
                 _OCR = False
@@ -5033,7 +5049,8 @@ class App(tk.Tk):
             except Exception:
                 pass
         self.S = ui_scale(self.winfo_screenheight(), dpi)
-        cv2.setNumThreads(max(1, (os.cpu_count() or 2) // 2))
+        cv2.setNumThreads(max(1, min(4, (os.cpu_count() or 2) // 3)))
+        self.easy_on_pc()
         W, H = int(round(UW * self.S)), int(round(UH * self.S))
         self.fonts = {}
         self.geometry(f"{W}x{H}+{(self.winfo_screenwidth() - W) // 2}+{max(0, (self.winfo_screenheight() - H) // 2 - 10)}")
@@ -5122,7 +5139,10 @@ class App(tk.Tk):
             self.after(900, mac_bare)
             self.after(1500, self.ask_rights)
         else:
-            keyboard.Listener(on_press=self.on_key, daemon=True).start()
+            if IS_WIN:
+                threading.Thread(target=self.wait_f8, daemon=True).start()
+            else:
+                keyboard.Listener(on_press=self.on_key, daemon=True).start()
         self.after(50, self.pump)
         self.after(200, self.tick)
         self.after(1500, self.follow)
@@ -7344,6 +7364,17 @@ class App(tk.Tk):
         self.phone.bye()
         self.destroy()
         os._exit(0)
+
+    def wait_f8(self):
+        """Look at the F8 key a few times a second. No hook, so no other program ever waits for this one."""
+        user32.GetAsyncKeyState.restype = ctypes.c_short
+        was = False
+        while True:
+            now = bool(user32.GetAsyncKeyState(0x77) & 0x8000)
+            if now and not was:
+                self.on_key(keyboard.Key.f8)
+            was = now
+            time.sleep(.04)
 
     def on_key(self, key):
         if key == keyboard.Key.f8 and (self.running() or self.ending):
