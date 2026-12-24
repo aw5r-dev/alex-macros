@@ -1,7 +1,7 @@
 {
- "n": 1798133069,
+ "n": 1798133592,
  "for": "3.2",
- "release": 1798326000,
+ "release": 1798153200,
  "steps": [
   [
    "The new start screen where you pick your game",
@@ -32,5 +32,5 @@
    "next"
   ]
  ],
- "sig": "a8e672238052cabf273f7df7bca47a73bf67fcf69d44c690fecfb4bc3a0867dc1f8e6f236b8aeb7241f52ad9dbe2f3ddd084f5e00202b55847c5c4bf18a0f403"
+ "sig": "c80838e47505daff7763efc62a539601664a156a0e2dc84d6fbaaebf48122cf22f0fb3b9519e997e852fe523a16ef45c45aa9c34cbb2ff23641cd23e48934b06"
 }
