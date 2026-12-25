@@ -8,6 +8,7 @@ F8 stops it. Build with build_exe.bat.
 import base64
 import ctypes
 import datetime
+import heapq
 import difflib
 import io
 import itertools
@@ -39,9 +40,15 @@ from pynput import keyboard
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 
-VERSION = "3.2.1"
+VERSION = "3.3"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("3.3", ["Meme Defense has a side farm now: new stages, gems, gold, unit XP, raids, Infinite or a stage you pick. Press Side farm.",
+             "It plays raids, and it learns new maps by itself.",
+             "Best team: it looks at all your units, fully upgraded, and puts the strongest on. Switch it on under Side farm, Extras.",
+             "It collects free rewards: login, quests, achievements and the free Battlepass row. It never buys anything.",
+             "Share what works: off unless you switch it on. Then winning unit places are shared between players, without names. It needs phone control.",
+             "It never presses Esc anymore, so it can't stop programs that run beside the game."]),
     ("3.2.1", ["Fixed: if another window was in front, the macro could type into it. Keys only go to Roblox now.",
                "Meme Defense could start facing the wrong way and walk into a wall. Now it looks where it stands and turns first.",
                "It reads your yen right now. It could miss the first digit and wait too long.",
@@ -252,7 +259,7 @@ def game_click(x, y, move_time=0.2):
 
 
 KEYS = {"w": (0x11, 0), "e": (0x12, 0), "left": (0x4B, 1), "right": (0x4D, 1), "a": (0x1E, 0), "s": (0x1F, 0), "d": (0x20, 0), "f": (0x21, 0), "i": (0x17, 0), "o": (0x18, 0),
-        "1": (2, 0), "2": (3, 0), "3": (4, 0), "4": (5, 0), "5": (6, 0), "6": (7, 0), "r": (0x13, 0), "esc": (1, 0), "enter": (0x1C, 0)}  # keyboard positions: games read these, not letters
+        "1": (2, 0), "2": (3, 0), "3": (4, 0), "4": (5, 0), "5": (6, 0), "6": (7, 0), "r": (0x13, 0), "enter": (0x1C, 0)}  # keyboard positions: games read these, not letters
 
 
 class _KEYIN(ctypes.Structure):
@@ -2958,6 +2965,24 @@ class Phone:
             old = 0.0
         return d.get("content") or "", old
 
+    def teach(self, ask, wait=12):
+        """One question to the bot in the player's own channel, about unit places. Returns the answer, or None."""
+        base = self.link().split("/messages/")[0]
+        text = f"`learn:{base64.b64encode(json.dumps(ask, separators=(',', ':')).encode()).decode()}`"
+        if len(text) > 1900:
+            return None
+        url, back = f"{base}/messages/{int(self.call('POST', {'content': text, 'flags': 4096, 'allowed_mentions': {'parse': []}}, url=base + '?wait=true', whole=True)['id'])}", None
+        try:
+            for _ in range(int(wait / 2)):
+                time.sleep(2)
+                m = re.fullmatch(r"`taught:([A-Za-z0-9+/=]{8,1800})`", self.call("GET", url=url)[0])
+                if m:
+                    back = json.loads(base64.b64decode(m[1]))
+                    break
+        finally:
+            self.call("DELETE", url=url)
+        return back
+
     def card(self, closed=False):
         a = self.app
         busy = a.running() and not closed
@@ -5087,7 +5112,13 @@ MEME_MAPS = {
     "snowedin": {"walk": (("w", 4),), "unit": 0.00537, "path": ((-0.0464, 0.3791), (-0.0464, 0.1960), (0.0147, 0.0678), (0.2161, 0.0495), (0.2002, -0.0702), (0.1026, -0.0641), (0.0879, -0.1581), (-0.0830, -0.2009), (-0.1416, -0.2497), (-0.1746, -0.3168), (-0.1502, -0.4267))},
 }
 MEME_MONEY = ("best", "hakuro")  # units that earn yen: they go down first, out of the way
-MEME_NAMES = {"happyhome": "Happy Home", "pizzaplace": "Pizza Place", "graveyard": "Graveyard", "royalclash": "Royal Clash", "snowedin": "Snowed In"}
+MEME_NAMES = {"happyhome": "Happy Home", "pizzaplace": "Pizza Place", "graveyard": "Graveyard", "royalclash": "Royal Clash", "snowedin": "Snowed In", "royalarena": "Royal Arena", "cursedbeach": "Cursed Beach"}
+
+
+def meme_name(name):
+    return MEME_NAMES.get(name) or name.capitalize()
+
+
 MEME_ROW = re.compile(r"(happyhome|pizzaplace|graveyard|royalclash|snowedin)act(\d)$")
 
 
@@ -5107,6 +5138,8 @@ def meme_place(ws):
         return "challenges"
     if "changemap" in t and "start" in t:
         return "party"
+    if "selectstage" in t and has("raids", "raidboss") and not has("worlds", "difficulty"):
+        return "raids"
     if "selectstage" in t and has("worlds", "acts", "difficulty"):
         return "story"
     if "progression" in t and "story" in t:
@@ -5161,7 +5194,7 @@ MEME_LAY = {"happyhome": (((0, -1), (1, 0)), 120.0, (104.0, 163.5)), "pizzaplace
 
 class Lessons:
     """What the app has learned about Meme Defense on this PC: from its own matches, and from watching the player play.
-    It stays in one small file next to the settings. Nothing is sent anywhere."""
+    It stays in one small file next to the settings. Only with "Share what works" switched on, winning unit places go to the Discord bot."""
     N = 220
 
     def __init__(self, app):
@@ -5202,9 +5235,23 @@ class Lessons:
         yy, xx = np.mgrid[0:96, 0:96]
         m = np.hypot(xx - 48.5, yy - 48) < 41
         b, best = a.astype(np.float32)[m].ravel(), (0, None)
+        for k, v in self.data.get("maps", {}).items():
+            if k not in self.pics and v.get("pic"):
+                self.pics[k] = np.asarray(Image.open(io.BytesIO(base64.b64decode(v["pic"]))).convert("RGB")).astype(np.float32)
         for k, p in self.pics.items():
             best = max(best, (float(np.corrcoef(b, p[m].ravel())[0, 1]), k))
         return best[1] if best[0] > .72 else None
+
+    def stamp(self, fr):
+        """The minimap as a small picture, to know a learned map again."""
+        out = io.BytesIO()
+        Image.fromarray(self.mini(fr, 96)).save(out, "JPEG", quality=80)
+        return base64.b64encode(out.getvalue()).decode()
+
+    def learned(self, name, fr=None):
+        """What the app found out by itself about a map: by its name, or by how its minimap looks."""
+        maps = self.data.setdefault("maps", {})
+        return maps.get(name) or (maps.get(self.which_map(fr)) if fr else None)
 
     def spots(self, name, before, during):
         """Where units stand: what was not on the minimap before the first wave, and then stayed. Given as places on the macro's own view."""
@@ -5269,7 +5316,7 @@ class Lessons:
             side = read(fr, .8, .39, 1, .49, 500)
             act = next((int(m.group(1)) for w, _, _ in side for m in [re.search(r"act(\d)", w)] if m), 0)
             self.now = dict(map=name, act=act, start=time.time(), seen=time.time(), wave=wave or 0, before=pic, pics=[], team=[], looked=time.time(), skip=(wave or 0) > 1)
-            self.app.log(f"Watching you play {MEME_NAMES[name]}" + (f" Act {act}" if act else ""))
+            self.app.log(f"Watching you play {meme_name(name)}" + (f" Act {act}" if act else ""))
         r = self.now
         r["seen"] = time.time()
         if wave is not None:
@@ -5293,12 +5340,35 @@ class Lessons:
         r, self.now = self.now, None
         where = [] if r["skip"] else self.spots(r["map"], r["before"], r["pics"])
         self.add("player", r["map"], r["act"], won, r["wave"], time.time() - r["start"], r["team"], where)
-        self.app.log(f"Learned from your match: {MEME_NAMES[r['map']]}, {'won' if won else 'lost'}, {len(where)} unit places seen")
+        self.app.log(f"Learned from your match: {meme_name(r['map'])}, {'won' if won else 'lost'}, {len(where)} unit places seen")
 
     # -------------------------------------------------- the lessons
     def add(self, who, name, act, won, wave, secs, team, spots):
         self.data["runs"].append(dict(who=who, map=name, act=act, won=bool(won), wave=int(wave or 0), secs=int(secs), team=list(team), spots=[[round(float(x), 4), round(float(y), 4)] for x, y in spots], at=int(time.time())))
         self.save()
+        if won and act and len(spots) >= 3:
+            self.share(name, act, self.data["runs"][-1]["spots"][:24], int(secs))
+
+    def share(self, name, act, spots=None, secs=0):
+        """Only when the player switched it on: tell the bot which places won, and hear which ones win for others.
+        Sent: the stage, the places and the time. No names, no account."""
+        a = self.app
+        if not a.set["m_share"] or not a.phone.link() or name not in MEME_LAY:
+            return
+        ask = {"map": name, "act": int(act)}
+        if spots:
+            ask.update(spots=spots, secs=max(30, min(7200, secs)))
+
+        def work():
+            try:
+                d = a.phone.teach(ask)
+                got = d and d.get("map") == name and d.get("act") == act and [[float(x), float(y)] for x, y in d["spots"]][:24]
+                if got and all(-1.5 <= v <= 1.5 for p in got for v in p):
+                    self.data.setdefault("shared", {})[f"{name}|{act}"] = {"spots": got, "secs": int(d["secs"]), "players": int(d["players"])}
+                    self.save()
+            except Exception:  # no internet, or the bot is asleep: play on without it
+                pass
+        threading.Thread(target=work, daemon=True).start()
 
     def of(self, name, act=None, who=None):
         return [r for r in self.data["runs"] if r["map"] == name and (act is None or r["act"] in (act, 0)) and (who is None or r["who"] == who)]
@@ -5313,6 +5383,9 @@ class Lessons:
                 lost += 1
         good = sorted((r for r in runs if r["won"] and len(r["spots"]) >= 3), key=lambda r: (r["who"] == "player" and lost > 0, -r["secs"]), reverse=True)
         best = good[0] if good else None
+        tip = self.data.get("shared", {}).get(f"{name}|{act}")
+        if not best and tip and tip["spots"] and self.app.set["m_share"] and lost < 2:  # nothing of our own yet: what won for others
+            best = {"who": "others", "spots": tip["spots"], "secs": tip["secs"], "players": tip["players"]}
         bad = [s for r in runs if r["who"] == "macro" and not r["won"] for s in r["spots"]][-24:] if lost else []
         return (best["spots"] if best else []), bad, lost, best
 
@@ -5342,6 +5415,7 @@ class Meme:
         self.units = []
         self.want, self.climbed = [], []
         self.app, self.tries, self.wins, self.lost, self.t_hour = app, {}, 0, 0, 0
+        self.streak, self.endless = {}, False
         self.title = ""
         self.done = {}  # tab: (cleared, all)
         self.file, self.memory, self.seen = APP_DIR / "meme_spots.json", {}, []
@@ -5427,9 +5501,11 @@ class Meme:
             if at == "lobby":
                 self.tap(ws, "play")
             elif at == "void":
-                self.tap(ws, "playgame")
+                self.tap(ws, "leave" if want == "lobby" else "playgame")
             elif at == "modes":
-                self.tap(ws, "story" if want == "story" else "challenges")
+                self.tap(ws, {"story": "story", "raids": "raids", "lobby": "back"}.get(want, "challenges"))
+            elif at == "raids":
+                a.click(fr.ox + .8935 * fr.w, fr.oy + .139 * fr.h)
             elif at == "challenges":
                 a.click(fr.ox + .882 * fr.w, fr.oy + .137 * fr.h)
             elif at == "story":
@@ -5473,6 +5549,7 @@ class Meme:
             end = time.time() + left
             if abs(end - self.t_hour) > 120:
                 self.tries = {k: v for k, v in self.tries.items() if k[0] not in ("hourly", "story")}
+                self.streak = {}
             self.t_hour = end
         self.seen = []
         for go in range(3):
@@ -5539,7 +5616,7 @@ class Meme:
             fr, ws = self.look()
             go = next(((x, y) for t, x, y in ws if t == "selectstage"), None)
             if go:
-                self.note(f"Everything new is too hard for now, so the units train on {MEME_NAMES[name]} Act {act}")
+                self.note(f"Everything new is too hard for now, so the units train on {meme_name(name)} Act {act}")
                 return name, act, *go
         return None
 
@@ -5552,9 +5629,15 @@ class Meme:
                     self.app.ui(self.done.__setitem__, n, (int(t[0]), most))
 
     # -------------------------------------------------- one match
+    @classmethod
+    def facing(cls, fr):
+        """Which way the player looks on the minimap, in degrees (0 up, 90 right). In first person that is the camera."""
+        m = cls.marker(fr)
+        return m[0] if m else None
+
     @staticmethod
-    def facing(fr):
-        """Which way the player looks on the minimap, in degrees (0 up, 90 right), from the small arrow next to the player's ring. In first person that is the camera."""
+    def marker(fr):
+        """(way the player looks, x, y) from the ring with the small arrow on the minimap. The way is None when the arrow is covered."""
         H, W, k = fr.h, fr.w, 2457 / fr.h
         c = cv2.resize(fr.rgb[int(.085 * H):int(.375 * H), int(.815 * W):int(.98 * W)], None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC).astype(np.float32)
         R, G, B = c[..., 0], c[..., 1], c[..., 2]
@@ -5566,22 +5649,287 @@ class Meme:
         h, w = m.shape
         Y, X = np.mgrid[0:h, 0:w]
         s[np.hypot(X - .505 * w, Y - .5 * h) > .43 * w] = -1
-        big, found = cv2.copyMakeBorder(m, 60, 60, 60, 60, cv2.BORDER_CONSTANT), []
+        big, found, rings = cv2.copyMakeBorder(m, 60, 60, 60, 60, cv2.BORDER_CONSTANT), [], []
+        at = lambda x, y: (int(.815 * W) * 819 / H + x / 3, int(.085 * H) * 819 / H + y / 3)  # noqa: E731
         for _ in range(6):  # the best few rings: the right one has an arrow and nothing else around it
             _, v, _, (x, y) = cv2.minMaxLoc(s)
-            if v < .2:
+            if v < .16:
                 break
+            rings.append((v, x, y))
             s[max(0, y - 14):y + 15, max(0, x - 14):x + 15] = -1
             q = big[y:y + 121, x:x + 121] * ((d > 32) & (d < 46))
             b, t = max((float((q * (np.abs((ang - t + 180) % 360 - 180) < 17)).sum()), t) for t in range(0, 360, 3))
             if 22 <= b <= 150:
                 near = (np.abs((ang - t + 180) % 360 - 180) < 24) * q
-                found.append((v - float(q.sum() - near.sum()) / 900, float(np.degrees(np.arctan2((near * xx).sum(), -(near * yy).sum()))) % 360))
-        return max(found)[1] if found else None
+                found.append((v - float(q.sum() - near.sum()) / 900, float(np.degrees(np.arctan2((near * xx).sum(), -(near * yy).sum()))) % 360, x, y))
+        if found:
+            _, way, x, y = max(found)
+            return way, *at(x, y)
+        return (None, *at(*max(rings)[1:])) if rings and max(rings)[0] > .3 else None
+
+    # ------- maps this app has never seen: it reads the enemies' way from the minimap, walks to a good place and measures how big things look
+    @staticmethod
+    def mini_way(pics):
+        """The enemies' way on the minimap as corners (x, y), in pixels of a picture 819 high, from where they come to where they go,
+        and how much of it was really seen. None if it can't be read."""
+        H, W, g = pics[0].h, pics[0].w, 0
+        k, X0, Y0 = 2457 / H, int(.815 * W), int(.085 * H)
+        for fr in pics:  # arrows run along the line: over a few pictures every bit of it is green once
+            a = cv2.resize(fr.rgb[Y0:int(.375 * H), X0:int(.98 * W)], None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC).astype(int)
+            R, G, B = a[..., 0], a[..., 1], a[..., 2]
+            h, w = R.shape
+            yy, xx = np.mgrid[0:h, 0:w]
+            inside = np.hypot(xx - .505 * w, yy - .5 * h) < .445 * w
+            g = np.maximum(g, np.clip((G - np.maximum(R, B) - 12) / 55, 0, 1) * (G > 80) * (R < 165) * (B > .30 * G) * (B < .72 * G) * (R < .62 * G) * inside)
+
+        def icon(m):
+            n, _, st, mid = cv2.connectedComponentsWithStats(cv2.morphologyEx((m & inside).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8)))
+            best = max((i for i in range(1, n) if 60 < st[i][4] < 4000), key=lambda i: st[i][4], default=None)
+            return None if best is None else mid[best]
+
+        a = cv2.resize(pics[0].rgb[Y0:int(.375 * H), X0:int(.98 * W)], None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC).astype(int)
+        R, G, B = a[..., 0], a[..., 1], a[..., 2]
+        red, pink = icon((R > 185) & (G < 110) & (B < 120) & (R - G > 95)), icon((R > 190) & (G < 120) & (B > 150) & (R - G > 100) & (B - G > 70))
+        if red is None or pink is None:
+            return None
+        g = cv2.morphologyEx(g.astype(np.float32), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+        g = cv2.GaussianBlur(cv2.erode(g, np.ones((3, 3))), (0, 0), 2)
+        cost = (1 + 150 * (1 - np.clip(g * 1.7, 0, 1)) ** 2)[::2, ::2].copy()  # gaps can be crossed, but that is expensive
+        hh, ww = cost.shape
+        s, e = (int(red[1]) // 2, int(red[0]) // 2), (int(pink[1]) // 2, int(pink[0]) // 2)
+        for p in (s, e):
+            cv2.circle(cost, (p[1], p[0]), 9, 3., -1)
+        far, came, todo = np.full(cost.shape, 1e9), {}, [(0., s)]
+        far[s] = 0
+        while todo:
+            v, p = heapq.heappop(todo)
+            if p == e:
+                break
+            if v > far[p]:
+                continue
+            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+                o = (p[0] + dy, p[1] + dx)
+                if 0 <= o[0] < hh and 0 <= o[1] < ww:
+                    nv = v + float(cost[o]) * (1.414 if dy and dx else 1)
+                    if nv < far[o]:
+                        far[o], came[o] = nv, p
+                        heapq.heappush(todo, (nv, o))
+        way = [e]
+        while way[-1] != s:
+            way.append(came[way[-1]])
+        way = np.array(way[::-1], float)[:, ::-1] * 2
+        seen = float(np.mean([g[int(y), int(x)] > .35 for x, y in way[10:-10]])) if len(way) > 30 else 0
+        pts = cv2.approxPolyDP(way.astype(np.float32)[:, None], 4.5, False)[:, 0]
+        return [(float(X0 * 819 / H + x / 3), float(Y0 * 819 / H + y / 3)) for x, y in pts], seen
+
+    def where(self):
+        """Where the player stands on the minimap, in the same pixels."""
+        got = []
+        for _ in range(4):
+            m = self.marker(self.app.frame())
+            if m:
+                got.append(m[1:])
+            self.app.pause(.05)
+        return np.median(np.array(got), axis=0) if got else None
+
+    def go_to(self, goal, near=1.6):
+        """Walk to a place on the minimap, looking after every step where that ended up. The camera has to face up on the minimap."""
+        a, goal, bad, side = self.app, np.array(goal, float), 0, 1
+        for _ in range(14):
+            p = self.where()
+            if p is None:
+                return False
+            d = goal - p
+            if np.abs(d).max() < near:
+                return True
+            ax = 0 if abs(d[0]) >= abs(d[1]) else 1
+            if bad and abs(d[1 - ax]) > near:  # something is in the way: first the other direction
+                ax = 1 - ax
+            sign = 1 if d[ax] > 0 else -1
+            secs = float(min(3.0, max(.1, abs(d[ax]) / self.pace)))
+            self.hold((("d", "a"), ("s", "w"))[ax][0 if sign > 0 else 1], secs)
+            a.pause(.12)
+            q = self.where()
+            if q is None:
+                return False
+            went, want = (q - p)[ax] * sign, abs(d[ax]) if secs < 3 else self.pace * 3
+            if secs > .45 and went > .55 * want:
+                self.walked.append((secs - .04, float(np.hypot(*(q - p)))))
+                self.pace = sum(v for _, v in self.walked) / sum(t for t, _ in self.walked)
+            if went < .3 * want and want > 2:
+                bad += 1
+                if bad > 5:
+                    return False
+                self.hold((("s", "w"), ("d", "a"))[ax][0 if side > 0 else 1], .5 + .25 * bad)  # around it
+                side = -side
+            elif went > .6 * want:
+                bad = 0
+        p = self.where()
+        return p is not None and np.abs(goal - p).max() < near * 2.5
+
+    def follow(self, way, goal):
+        """Along the enemies' way, which has no obstacles, to a place on it."""
+        P = np.concatenate([p + (q - p) * np.linspace(0, 1, max(2, int(np.hypot(*(q - p)))))[:, None] for p, q in zip(way, way[1:])])
+        p = self.where()
+        if p is None:
+            return False
+        i, j = int(np.hypot(*(P - p).T).argmin()), int(np.hypot(*(P - goal).T).argmin())
+        if np.hypot(*(P[i] - p)) > 3 and not self.go_to(P[i], 2.4):
+            return False
+        for c in way if j > i else way[::-1]:  # every corner between here and there
+            n = int(np.hypot(*(P - c).T).argmin())
+            if min(i, j) + 3 < n < max(i, j) - 3 and not self.go_to(c, 2.2):
+                return False
+        return self.go_to(goal)
+
+    HOME = {"pizzaplace": (1277.0, 161.4), "happyhome": (1297.0, 242.2), "snowedin": (1251.0, 196.0)}  # where the player should stand, on the minimap
+
+    def arrive(self, name, plan):
+        """Walking by the clock ends up somewhere else when the game stutters. So: look on the minimap where that was, walk the rest,
+        and if a little is still missing, move the plan along with it."""
+        if name not in self.HOME:
+            return plan
+        rows, z, _ = self.lay
+        goal, rows, pace, stuck = np.array(self.HOME[name]), np.array(rows, float), 16 * z * plan["unit"], 0
+        first = None
+        def here():
+            got = [m[1:] for m in (self.marker(self.app.frame()) for _ in range(4)) if m and m[0] is not None]  # only when the arrow is clear to see
+            at = np.median(np.array(got), axis=0) if len(got) >= 2 else None
+            return at if at is not None and max(np.hypot(*(np.array(g) - at)) for g in got) < 3 else None
+
+        near = 1.6 / z
+        for go in range(9):
+            me = here()
+            if me is None:
+                return plan
+            right, down = rows @ (goal - me) / z  # what is missing, in screen heights
+            first = first or (right, down)
+            if max(abs(right), abs(down)) < near or go == 8:
+                break
+            side = abs(right) >= abs(down)
+            if stuck:
+                side = not side
+            off = right if side else down
+            key = ("d" if off > 0 else "a") if side else ("s" if off > 0 else "w")
+            self.hold(key, float(min(3, max(.12 if not stuck else .45, abs(off) * z / pace))))
+            self.app.pause(.15)
+            now = here()
+            stuck = now is not None and float(np.hypot(*(now - me))) < .25 * abs(off) * z
+        if max(map(abs, first)) > near:
+            self.note(f"Ended up {np.hypot(*first):.2f} screens beside the spot, walked on until {np.hypot(right, down):.2f}")
+        if max(abs(right), abs(down)) < near:
+            return plan
+        return {**plan, "moved": True, "path": tuple((x + float(right), y + float(down)) for x, y in plan["path"])}
+
+    def measure(self, team):
+        """How big one step of range looks from here, in screen heights: from the dashed circle around a unit in the hand."""
+        a, h = self.app, None
+        hands = sorted((c["rng"], k) for k, c in team.items() if not c.get("money") and "income" not in c and c.get("rng", 0) > 5)
+        if not hands:
+            return None
+        rng, k = hands[0]
+        self.park()
+        a.pause(.2)
+        base = a.frame()
+        h = base.h
+        self.hold(str(k), .1)
+        a.pause(.4)
+        got, th = [], np.linspace(0, 2 * np.pi, 240, endpoint=False)
+        for x, y in ((.13, .02), (-.13, .02), (0, -.16), (.2, -.12), (-.2, -.12), (.26, .06), (-.26, .06), (.1, .12), (-.1, .12), (.34, -.04), (-.34, -.04), (.05, -.08), (-.05, -.08)):
+            px, py = base.w / 2 + x * h, h / 2 + y * h
+            self.aim(base, base.ox + px, base.oy + py)
+            a.pause(.25)
+            now = a.frame()
+            if self.tint(base, now, base.ox + px, base.oy + py, .03 * h) is not True:
+                continue
+            A, B, prof, us = now.rgb.astype(np.float32), base.rgb.astype(np.float32), [], np.linspace(.0042, .034, 400)
+            for u in us:
+                X, Y = np.int32(px + u * rng * h * np.cos(th)), np.int32(py + u * rng * h * np.sin(th))
+                ok = (X >= 0) & (X < .8 * base.w) & (Y >= .2 * h) & (Y < .68 * h)
+                if ok.sum() < 90:
+                    prof.append(0)
+                    continue
+                p, q = A[Y[ok], X[ok]], B[Y[ok], X[ok]]
+                prof.append(float(((p[:, 1] > q[:, 1] + 6) & (p[:, 2] > q[:, 2] + 6) & (p.min(1) > 150) | (np.abs(p - (205, 232, 240)).max(1) < 38)).mean()))
+            i = int(np.argmax(prof))
+            if prof[i] > .2 and prof[i] > 3 * float(np.median(prof)):
+                got.append(float(us[i]))
+                if len(got) >= 3:
+                    break
+        self.hold(str(k), .1)
+        a.pause(.3)
+        return float(np.median(got)) if got else None
+
+    def local(self, m):
+        """A learned map as the macro sees it from where the player stands right now."""
+        me, k = self.where(), m["scale"] * m["unit"]
+        if me is None:
+            return None
+        self.lay = (((1, 0), (0, 1)), 1 / k, (float(me[0]) - 1195, float(me[1]) - 78))
+        return {"unit": m["unit"], "path": tuple((float((x - me[0]) * k), float((y - me[1]) * k)) for x, y in m["way"]), "walk": (), "learned": True}
+
+    def survey(self, name, team):
+        """Learn a new map: takes a minute, only the first time."""
+        a = self.app
+        self.show(meme_name(name), "New map", "Learning it, about a minute")
+        self.note(f"{meme_name(name)} is a new map, learning it")
+        fr, ws = self.look()
+        self.camera(ws, fr, 0, 0.0)
+        pics = []
+        for _ in range(9):
+            pics.append(a.frame())
+            a.pause(.22)
+        got, start = self.mini_way(pics), self.where()
+        if got is None or got[1] < .75 or start is None:
+            self.note(f"Can't read the way on the minimap ({'nothing' if got is None else format(got[1], '.2f')})")
+            self.picture("problem")
+            return None
+        way = np.array(got[0])
+        self.pace, self.walked = 8.7, []
+        P = np.concatenate([p + (q - p) * np.linspace(0, 1, max(2, int(np.hypot(*(q - p)))))[:, None] for p, q in zip(way, way[1:])])
+
+        def seen(at, unit, scale):
+            v = (P - at) * unit * scale
+            return int(((v[:, 0] > -.72) & (v[:, 0] < .5) & (v[:, 1] > -.27) & (v[:, 1] < .27)).sum() * scale)  # how many steps of the way are on the screen
+
+        tried, best = [], None
+        for _ in range(5):
+            scale = 16 * sum(t for t, _ in self.walked) / sum(v for _, v in self.walked) if self.walked else 1.85  # everybody walks 16 steps a second
+            spots = [(seen(q, .0054, scale), i) for i, q in enumerate(P) if i % 4 == 0 and all(np.hypot(*(q - t)) > 13 for t in tried)]
+            if not spots:
+                break
+            goal = P[max(spots)[1]]
+            tried.append(goal)
+            if not self.follow(way, goal):
+                self.note("Couldn't walk there, trying another place")
+                continue
+            unit = self.measure(team)
+            if unit is None:
+                continue
+            scale = 16 * sum(t for t, _ in self.walked) / sum(v for _, v in self.walked) if self.walked else scale
+            here = self.where()
+            n = seen(here, unit, scale)
+            self.note(f"From here one step is {unit:.4f} screens, {n} steps of the way in view")
+            if best is None or n > best[0]:
+                best = (n, here, unit, scale)
+            if unit < .0066:  # all the way out: nothing blocks the view here
+                break
+        if best is None:
+            self.note("Found no good place to stand")
+            self.picture("problem")
+            return None
+        _, goal, unit, scale = best
+        if np.hypot(*(self.where() - goal)) > 3 and not self.follow(way, goal):
+            return None
+        m = {"unit": round(unit, 5), "scale": round(scale, 3), "pace": round(self.pace, 2), "goal": [round(float(v), 1) for v in goal], "way": [[round(float(x), 1), round(float(y), 1)] for x, y in way], "pic": a.lessons.stamp(pics[0])}
+        a.lessons.data.setdefault("maps", {})[name] = m
+        a.lessons.save()
+        self.note(f"Learned {meme_name(name)}: {len(way) - 1} pieces of way, one step is {unit:.4f} screens and {1 / scale:.2f} minimap pixels")
+        return self.local(m)
 
     def turn_to(self, want):
         """Turn until the player looks this way on the minimap. The game doesn't always start everyone facing the same way."""
-        a, per, first, was, sent = self.app, None, None, 0, 0
+        a, per, first, was, sent, stuck = self.app, None, None, 0, 0, 0
         for go in range(9):
             a.pause(.25)
             got = self.facing(a.frame())
@@ -5595,9 +5943,13 @@ class Meme:
             if go and per is None:
                 moved = (got - was + 180) % 360 - 180
                 if abs(moved) < 3:
-                    self.note("Can't turn the camera")
-                    return False
-                per = moved / sent
+                    stuck += 1
+                    if stuck > 3:
+                        self.note("Can't turn the camera")
+                        return False
+                    self.hold("i", 1.2)  # not all the way in yet: only then the mouse turns the player
+                else:
+                    per = moved / sent
             sent, was = int(max(-1500, min(1500, off / per))) if per else 160, got
             n = abs(sent)
             while n > 0:
@@ -5884,26 +6236,44 @@ class Meme:
         d = np.median((b - a).reshape(-1, 3), axis=0)
         red = d[0] - (d[1] + d[2]) / 2
         bad = red > 100
-        return False if bad else True if np.abs(d).sum() > 14 else None
+        return False if bad else True if np.abs(d).sum() > 40 else None  # on dark walls the red one is hardly visible: a faint change is no yes
 
     def set_up(self, name, act=0):
         """Read the player's units, walk to the best part of the path and lay everything out before the first wave.
         Units without money yet wait as ghosts and come out by themselves."""
-        a, plan = self.app, MEME_MAPS[name]
-        self.show(MEME_NAMES[name], "Your team", "Reading your units")
+        self.field = self.app.frame()
+        a, plan, learned = self.app, MEME_MAPS.get(name), self.app.lessons.learned(name, self.app.frame())
+        self.lay = MEME_LAY.get(name)
+        self.show(meme_name(name), "Your team", "Reading your units")
         self.like, self.avoid, lost, best = self.app.lessons.plan(name, act)
         self.beaten = lost
         if best and best["who"] == "player":
             self.note(f"Placing like you did when you won here in {span(best['secs'])}")
+        elif best and best["who"] == "others":
+            self.note(f"Using places that won for {best['players']} other player{'s' if best['players'] != 1 else ''}")
         elif lost:
             self.note(f"Lost here {lost} time{'s' if lost > 1 else ''}, so trying other spots and stronger units")
-        team = self.read_team(improve=lost > 0)
+        team = self.read_team(improve=lost > 0 and not a.set["m_team"])  # with Best team on that is already done
         fr, ws = self.look()
-        self.show(MEME_NAMES[name], "Placing", "Finding the best spots")
-        lay = MEME_LAY[name][0]  # which way is up on the macro's own view, seen on the minimap
-        self.camera(ws, fr, plan.get("zoom", 0), float(np.degrees(np.arctan2(-lay[0][1], lay[1][1]))) % 360)
-        for key, secs in plan["walk"]:
-            self.hold(key, secs)
+        self.show(meme_name(name), "Placing", "Finding the best spots")
+        if plan:
+            lay = self.lay[0]  # which way is up on the macro's own view, seen on the minimap
+            self.camera(ws, fr, plan.get("zoom", 0), float(np.degrees(np.arctan2(-lay[0][1], lay[1][1]))) % 360)
+            for key, secs in plan["walk"]:
+                self.hold(key, secs)
+            plan = self.arrive(name, plan)
+        elif learned:
+            self.camera(ws, fr, 0, 0.0)
+            self.pace, self.walked = learned.get("pace", 8.7), []
+            if self.follow(np.array(learned["way"], float), np.array(learned["goal"], float)):
+                plan = self.local(learned)
+        if not plan:
+            plan = self.survey(name, team)
+        if not plan:
+            self.note("Couldn't learn this map, so the game's own Auto Play places the units")
+            a.click(fr.ox + .925 * fr.w, fr.oy + .711 * fr.h)
+            self.units = []
+            return
         a.pause(.7)
         fr = a.frame()
         for k, cost in self.slots(fr):  # anything the window didn't show still gets played
@@ -5912,11 +6282,13 @@ class Meme:
             c["money"] = "income" in c or any(w in c["name"] for w in MEME_MONEY) or c.get("dmg") == 0
             c.setdefault("rng", 12.0)
             c["power"] = (c.get("dps") or c.get("dmg", 300) / max(.3, c.get("spa", 5))) / max(100, c.get("cost", 600))
-        known = self.memory.setdefault(f"{name} {fr.w}x{fr.h}", {})
+        known = {} if plan.get("learned") or plan.get("moved") else self.memory.setdefault(f"{name} {fr.w}x{fr.h}", {})
+        self.known = known
         for c in team.values():
             c["tree"] = self.tree_of(c)
         self.plan, self.field, self.crew, self.saved, self.bold = plan, fr, team, [], 1.35 if lost else 1.0
-        self.units, self.spent, self.miss, self.goal, self.auto, self._open = [], 0, 0, None, 0, None
+        self.units, self.spent, self.miss, self.goal, self.auto, self._open, self.fails, self.hunts = [], 0, 0, None, 0, None, {}, {}
+        self.rich, self._had = False, 0
         money = self.money(fr) or 1000
         for k in sorted(team, key=lambda k: (not team[k]["money"], -self.peak(team[k]))):  # a place for every unit, the best ones for whoever ends up strongest
             c = team[k]
@@ -5927,14 +6299,12 @@ class Meme:
                 self.saved.append((k, got))
         if not self.saved:
             self.note("Found no free spots")
-        for _ in range(8):  # what the money allows before the first wave
+        for _ in range(14):  # what the money allows before the first wave
             can = [q for q in self.saved if team[q[0]].get("cost", 600) <= money]
             if not can:
                 break
-            q = max(can, key=lambda q: self.worth_new(*q)[0])
-            self.saved.remove(q)
-            if self.drop(*q):
-                self.units.append({"k": q[0], "at": q[1], "lvl": 0})
+            q = max(can, key=lambda q: self.worth_new(*q)[0] * .5 ** self.fails.get(q[0], 0))
+            if self.place(q):
                 self.study(team[q[0]])
                 money -= team[q[0]].get("cost", 600)
         self.team = [c["name"] for c in team.values()]
@@ -6127,16 +6497,17 @@ class Meme:
             s = next((s for s in self.saved if s[0] == k), None)
             if s and self.crew[k]["money"]:
                 pays = self.earner(self.crew[k], -1)
-                if pays and guards >= max(1, min(cap, earners + more)) and not self.hurt:
+                if pays and guards >= max(1, min(cap, earners + more)) and not self.hurt and not self.rich:
                     opts.append((1e6 / pays, "new", k, s, self.crew[k].get("cost", 600)))
             elif s:
                 g, cost = self.worth_new(k, s[1])
+                g *= .6 ** self.fails.get(k, 0)  # keeps missing: meanwhile the money goes into the others
                 opts.append((g, "new", k, s, cost))
         for u in [] if self.auto else self.units:
             c = self.crew[u["k"]]
             if c["money"]:
                 pays = self.earner(c, u["lvl"]) if u["lvl"] + 1 < len(c["tree"]) else None
-                if pays and guards >= max(1, min(cap, u["lvl"] + more)) and not self.hurt:
+                if pays and guards >= max(1, min(cap, u["lvl"] + more)) and not self.hurt and not self.rich:
                     opts.append((1e6 / pays, "up", u, None, c["tree"][u["lvl"] + 1]["cost"]))
                 continue
             tree, now = c["tree"], self.worth(c, u["lvl"], u["at"])
@@ -6146,6 +6517,21 @@ class Meme:
                 g = (self.worth(c, lv, u["at"]) - now) / max(50, total) * self.bold
                 opts.append((g, "up", u, None, tree[u["lvl"] + 1]["cost"]))
         return max(opts, key=lambda o: o[0], default=None)
+
+    def more(self):
+        """Everything is bought and there is money left: is there room for another fighter that didn't get a place yet?"""
+        for k, c in sorted(self.crew.items(), key=lambda q: -self.peak(q[1])):
+            out = sum(u["k"] == k for u in self.units)
+            if c["money"] or out >= int(c.get("most") or 1) or self.hunts.get(k, 0) >= 3:
+                continue
+            self.hunts[k], self.fails[k] = self.hunts.get(k, 0) + 1, 0
+            self.unlist()
+            got = self.put(k, c, self.plan, self.field, [u["at"] for u in self.units], self.known, 0, False)
+            if got:
+                self.note(f"Money left, so one more {c['name']}")
+                self.saved.append((k, got))
+                return True
+        return False
 
     def spend(self):
         """Buy the best thing if there is money for it, else save up for it. True when everything is bought."""
@@ -6158,10 +6544,13 @@ class Meme:
         for _ in range(40):
             if a.stop_evt.is_set():
                 raise Stopped()
+            self.rich = bool(yen) and yen > 6000 + sum(self.crew[q[0]].get("cost", 600) for q in self.saved if not self.crew[q[0]]["money"])
             buy = self.best_buy()
+            if buy is None and self.more():
+                continue
             if buy is None:
                 return not self.auto and not any(len(self.crew[u["k"]]["tree"]) < 2 for u in self.units)
-            rest = [q for q in self.saved if not self.crew[q[0]]["money"]]
+            rest = [q for q in self.saved if not self.crew[q[0]]["money"] and self.fails.get(q[0], 0) < 3]
             if buy[1] == "up" and rest and yen and yen >= buy[4] + sum(self.crew[q[0]].get("cost", 600) for q in rest):  # enough for everything: first get them all out
                 q = max(rest, key=lambda q: self.worth_new(*q)[0])
                 buy = (0, "new", q[0], q, self.crew[q[0]].get("cost", 600))
@@ -6177,10 +6566,12 @@ class Meme:
                 yen, fresh = self.purse(), True  # counted down in the head until here: look again
                 continue
             if what == "new":
-                self.saved.remove(spot)
-                if self.drop(thing, spot[1]):
-                    self.units.append({"k": thing, "at": spot[1], "lvl": 0})
-                    self.study(self.crew[thing])
+                if not self.place(spot):
+                    yen, fresh = self.purse(), True
+                    if time.time() - t0 > 14:
+                        return False
+                    continue
+                self.study(self.crew[thing])
             elif not self.raise_listed(thing) and not self.raise_unit(thing):
                 self.miss += 1
                 if self.miss >= 6:  # can't click units on this screen: let the game's own Auto do it
@@ -6192,19 +6583,24 @@ class Meme:
             else:
                 self.miss = 0
             yen, fresh = yen - cost, False
+            self._had = yen
             if time.time() - t0 > 14:  # look up now and then: a boss may be here, or the match over
                 return False
         return False
 
     def purse(self):
-        """The yen in hand. A few tries, because a number flying by can cover it."""
-        for _ in range(3):
+        """The yen in hand. A few tries, because a number flying by can cover it, or the front half of it."""
+        seen, had = [], getattr(self, "_had", 0)
+        for _ in range(4):
             self.park()
             yen = self.money(self.app.frame())
             if yen is not None:
-                return yen
+                seen.append(yen)
+                if yen > .3 * had - 200 or len(seen) >= 3:
+                    break
             self.app.pause(.25)
-        return None
+        self._had = max(seen) if seen else 0
+        return self._had if seen else None
 
     @staticmethod
     def marks(fr):
@@ -6246,21 +6642,58 @@ class Meme:
             x, y = M @ np.array([x, y, 1.0])
         return now.ox + x, now.oy + y
 
+    def place(self, q):
+        """Put a planned unit down. If the game says no there, the plan moves a little to the side for the next try."""
+        k, at = q
+        self.saved.remove(q)
+        if self.drop(k, at):
+            self.units.append({"k": k, "at": at, "lvl": 0})
+            return True
+        n = self.fails[k] = self.fails.get(k, 0) + 1
+        if "said no" in getattr(self, "why", ""):  # blue, but the game refuses: not again on this map
+            self.known[f"{at[0]:.3f},{at[1]:.3f}"] = False
+            self.remember()
+        u, busy = self.plan["unit"], [z["at"] for z in self.units] + [z[1] for z in self.saved]
+        got = self.put(k, self.crew[k], self.plan, self.field, busy, self.known, 0, False) if n <= 3 else None  # look for a place that is really free
+        if got:
+            self.saved.append((k, got))
+        elif n <= 10:
+            for i in range(24):
+                turn, far = 2.4 * (n + i), (1 + .5 * ((n + i) % 5)) * u
+                new = (at[0] + far * float(np.cos(turn)), at[1] + far * float(np.sin(turn)))
+                if abs(new[0]) < .72 and -.36 < new[1] < .3 and all((new[0] - p[0]) ** 2 + (new[1] - p[1]) ** 2 > (3.9 * u) ** 2 for p in busy):
+                    self.saved.append((k, new))
+                    break
+            if n in (1, 5):
+                self.note(f"{self.crew[k]['name']} didn't fit at {getattr(self, 'why', '')}, looking for another place")
+        return False
+
     def drop(self, k, at):
         """Place a unit on a spot that was tested before."""
         a = self.app
         self.unlist()
         self.close_panel()
+        x, y = self.spot_on(at)
+        base = a.frame()
         self.hold(str(k), .1)
         a.pause(.35)
-        x, y = self.spot_on(at)
         self.aim(self.field, x, y)
-        a.pause(.15)
+        r = self.crew[k].get("rng", 12) * self.plan["unit"] * self.field.h * .55
+        for _ in range(3):
+            a.pause(.3)
+            ok = self.tint(base, a.frame(), x, y, r)
+            if ok is not None:
+                break
+        self.why = f"{at[0]:.2f},{at[1]:.2f} " + ("red" if ok is False else "blue" if ok else "nothing in hand")
+        if ok is False:  # red: not here
+            self.hold(str(k), .1)
+            return False
         a.click(x, y)
         a.pause(.6)
         fr = a.frame()
         said = " ".join(t for t, _, _ in a.vis.words_in(fr, .25, 0, .75, .08, 1100, pad=True))
         if "place" in said and ("cant" in said or "unitthere" in said):
+            self.why += ", the game said no"
             self.hold(str(k), .1)
             return False
         return True
@@ -6410,13 +6843,16 @@ class Meme:
             if known.get(tag) is False or any(v is False and (float(t.split(",")[0]) - x) ** 2 + (float(t.split(",")[1]) - y) ** 2 < (.9 * u) ** 2 for t, v in known.items()):
                 continue
             tried += 1
-            if tried > 45:
+            if tried > (14 if self.wave else 45):  # enemies are coming: no long search
                 break
             px, py = fr.ox + fr.w / 2 + x * fr.h, fr.oy + fr.h / 2 + y * fr.h
             self.aim(fr, px, py)
             a.pause(.14)
             now = a.frame()
             ok = self.tint(base, now, px, py, c["rng"] * u * fr.h * .55)
+            if ok:  # the circle comes a moment after the mouse, so this may still be the blue of the last place
+                a.pause(.2)
+                ok = self.tint(base, a.frame(), px, py, c["rng"] * u * fr.h * .55)
             if not checked:
                 n = self.held(now, k)
                 if n is None and ok is None or n and n[0] >= n[1]:
@@ -6599,13 +7035,14 @@ class Meme:
                     self.hurt = True
                     self.note(f"An enemy got through ({lives} lives left), so all yen goes into defence now")
                 self.lives = lives if self.lives is None else min(self.lives, lives)
-            wave = next((t for t, x, y in ws if re.fullmatch(r"\d{2,4}", t) and abs(x - fr.ox - .49 * fr.w) < .02 * fr.w and y < fr.oy + .06 * fr.h), None)
+            wave = next((t for t, x, y in ws if re.fullmatch(r"\d{1,3}(?:[il1]n[ftl1])?" if self.endless else r"\d{2,4}", t) and abs(x - fr.ox - .49 * fr.w) < .02 * fr.w and y < fr.oy + .06 * fr.h), None)
             if wave:
-                n = wave[:-2] if len(wave) > 2 else wave[:1]
-                self.wave = max(self.wave, int(n))
-                if 5 <= int(wave[len(n):] or 0) <= 60:
+                n = re.match(r"\d+?(?=[il1]n[ftl1]$)|\d+", wave).group() if self.endless else wave[:-2] if len(wave) > 2 else wave[:1]
+                if not self.endless or int(n) <= self.wave + 6:
+                    self.wave = max(self.wave, int(n))
+                if not self.endless and 5 <= int(wave[len(n):] or 0) <= 60:
                     self.waves = int(wave[len(n):])
-                self.show(self.title, f"Wave {n}", f"of {wave[len(n):]}")
+                self.show(self.title, f"Wave {n}", "Endless" if self.endless else f"of {wave[len(n):]}")
             if not self.boss and at != "ready" and self.boss_bar(fr) and self.boss_bar(a.frame()):
                 self.boss = True
                 self.focus()
@@ -6623,9 +7060,11 @@ class Meme:
 
     def play(self, tab, name, act, x, y):
         a = self.app
-        title = self.title = f"{MEME_NAMES[name]} Act {act}"
-        kind = "Story" if tab == "story" else tab.title() + " challenge"
-        self.show(kind, MEME_NAMES[name], f"Act {act}, opening")
+        title = self.title = f"{meme_name(name)} Act {act}"
+        kind = {"story": "Story", "mine": "Side farm", "raid": "Raid", "inf": "Infinite"}.get(tab) or tab.title() + " challenge"
+        if tab == "inf":
+            title = self.title = f"{meme_name(name)} Infinite"
+        self.show(kind, meme_name(name), f"Act {act}, opening")
         self.note(f"{kind}: {title}")
         a.step(f"Playing {title}")
         a.click(x, y)
@@ -6651,23 +7090,40 @@ class Meme:
         name = a.lessons.which_map(fr)
         said = " ".join(t for t, x, y in ws if x > fr.ox + .8 * fr.w and fr.oy + .38 * fr.h < y < fr.oy + .5 * fr.h)
         m = re.search(r"act\s*(\d)", said)
-        if name not in MEME_MAPS:
-            self.note("In a match on a map I don't know")
-            return False
+        if not name:  # a map this app has never seen: call it by the name on the screen
+            name = max((re.sub(r"[^a-z]", "", t) for t, x, y in ws if x > fr.ox + .85 * fr.w and fr.oy + .43 * fr.h < y < fr.oy + .49 * fr.h), key=len, default="")
+            if len(name) < 4:
+                self.note("In a match on a map I don't know")
+                return False
         act = int(m.group(1)) if m else 1
-        kind = "Challenge" if "challenge" in said else "Story"
-        self.title = f"{MEME_NAMES[name]} Act {act}"
+        inf = any(w in said for w in ("infinite", "endless", "inflnite"))
+        act, kind = (7, "Infinite") if inf else (act, "Challenge" if "challenge" in said else "Raid" if "raid" in said else "Story")
+        self.title = f"{meme_name(name)} {'Infinite' if inf else f'Act {act}'}"
         self.note(f"Already inside: {self.title}")
         a.step(f"Playing {self.title}")
         self.respawn()
-        self.match(kind.lower(), kind, name, act, a.frame())
+        self.match("inf" if inf else kind.lower(), kind, name, act, a.frame())
         return True
 
     def respawn(self):
-        """The player may stand anywhere: a respawn puts them back at the start."""
-        for key, wait in (("esc", 1), ("r", 1), ("enter", 7)):
-            self.hold(key, .1)
-            self.app.pause(wait)
+        """The player may stand anywhere: a respawn puts them back at the start. Through the Roblox button in the corner: the Esc key means
+        "stop" in some programs that run beside the game."""
+        a = self.app
+        for _ in range(3):
+            fr = a.frame()
+            a.click(fr.ox + .0141 * fr.w, fr.oy + .0238 * fr.h)
+            a.pause(1.1)
+            fr, ws = self.look()
+            if any(t in ("resume", "respawn", "leave", "resumegame", "resetcharacter", "leaveexperience") for t, _, _ in ws):
+                break
+        else:
+            self.note("Couldn't open the Roblox menu to respawn")
+            return False
+        self.hold("r", .1)
+        a.pause(1)
+        self.hold("enter", .1)
+        a.pause(7)
+        return True
 
     def match(self, tab, kind, name, act, fr):
         """From the open map to the result."""
@@ -6675,8 +7131,10 @@ class Meme:
         t0 = time.time()
         self.tries[(tab, name, act)] = self.tries.get((tab, name, act), 0) + 1
         self.team, self.spots, self.wave, self.units = [], [], 0, []
-        self.waves, self.lives, self.hurt, self.list_on, self._page = 15, None, False, False, None
+        self.waves, self.lives, self.hurt, self.list_on, self._page = 60 if tab == "inf" else 15, None, False, False, None
+        self.endless = tab == "inf"
         self.check_settings()
+        a.lessons.share(name, act)
         own = self.auto_play(fr)
         if own and a.lessons.plan(name, act)[2]:
             self.note("Auto Play lost here last time, so I switch it off and place the units myself")
@@ -6689,18 +7147,423 @@ class Meme:
             self.set_up(name, act)
         if not a.lessons.data["settings"].get("autovotestart"):
             self.begin()
-        end, ws = self.fight()
+        end, ws = self.fight(5400 if tab == "inf" else 1500)
         secs = time.time() - t0
         won = end == "won"
+        if tab == "inf" and end in ("won", "lost"):  # it always ends with a loss: what counts is how far it got
+            a.lessons.add("macro", name, 7, True, self.wave, secs, self.team, self.spots)
+            self.wins += 1
+            self.note(f"{title}: reached wave {self.wave} in {span(secs)}")
+            a.step(f"{title}: wave {self.wave} in {span(secs)}", loud=True)
+            a.discord.send(f"{title}: wave {self.wave}", f"Infinite, {span(secs)}.", Discord.GREEN)
+            return True
+        self.streak[(tab, name, act)] = 0 if won else self.streak.get((tab, name, act), 0) + (end == "lost")
         if tab == "story" and end == "lost":
             self.tries[("train", name, act)] = self.tries.get(("train", name, act), 0) + 1
         if end in ("won", "lost"):
-            a.lessons.add("macro", name, act, won, 15 if won else self.wave, secs, self.team, self.spots)
+            a.lessons.add("macro", name, act, won, self.waves if won else self.wave, secs, self.team, self.spots)
         self.wins, self.lost = self.wins + won, self.lost + (end == "lost")
         self.note(f"{title}: {end} after {span(secs)}")
         a.step(f"{title}: {'won' if won else 'lost'} in {span(secs)}", loud=True)
         a.discord.send(f"{title} {'cleared' if won else 'lost'}", f"{kind}, {span(secs)}. Today: {self.wins} won, {self.lost} lost.", Discord.GREEN if won else Discord.RED)
         return won
+
+    # ------- 3.3: raids, Infinite, the side farm, the best team and free rewards
+    RAIDS = ("royalarena", "cursedbeach")
+    CLIMB = ("happyhome", "royalclash", "graveyard", "snowedin", "pizzaplace")
+
+    def side(self):
+        """What to play while no challenge is open: (tab, name, act, x, y) or None."""
+        q = self.app.set
+        aim = q["m_aim"]
+        if aim == "off":
+            return None
+        if aim == "raid":
+            got = self.raid(q["m_raid"], q["m_ract"], q["m_hard"])
+        elif aim == "inf":
+            got = self.stage(self.CLIMB[q["m_world"]], 7, False)
+        elif aim == "mine":
+            got = self.stage(self.CLIMB[q["m_world"]], q["m_act"] + 1, q["m_hard"])
+        elif aim in ("gems", "gold", "xp"):
+            got = self.best_stage(aim)
+        else:
+            got = None
+        if got in ("ready", "match"):
+            return got
+        if got:
+            return got
+        if aim != "climb":
+            self.note("That isn't open yet or too hard for now, so I play the story in between")
+        got = self.story()
+        return got if got in ("ready", "match") or not got else ("story", *got)
+
+    def tired(self, tab, name, act):
+        """Lost there three times in a row since START: leave it for this hour."""
+        return self.streak.get((tab, name, act), 0) >= 3
+
+    def raid(self, which, act, hard):
+        """Open the raid page and pick: which 0 = the first that can be won, act 0 = the newest open one."""
+        a = self.app
+        names = self.RAIDS if not which else (self.RAIDS[which - 1],)
+        for name in names:
+            fr, ws, at = self.goto("raids")
+            if at != "raids":
+                return at
+            if not self.tap([w for w in ws if w[1] < fr.ox + .28 * fr.w], name):
+                self.note(f"Can't see the raid {meme_name(name)}")
+                continue
+            a.pause(1.1)
+            fr, ws = self.look()
+            if not self.hard(ws, fr, hard, .17):
+                continue
+            a.click(fr.ox + .446 * fr.w, fr.oy + .66 * fr.h)  # unfold the acts
+            a.pause(.9)
+            fr = a.frame()
+            rows = {}
+            for t, x, y in self.raw(fr, .31, .28, .59, .62, 1100):
+                w = re.sub(r"[^a-z0-9]", "", t.lower())
+                n = 3 if w.startswith("raidboss") else int(w[3]) if re.match(r"act[123]", w) else 0
+                if n and n not in rows:
+                    name_line = fr.rgb[int((y - .045) * fr.h):int((y - .012) * fr.h), int(.355 * fr.w):int(.52 * fr.w)]
+                    rows[n] = (x, y, float(np.percentile(name_line.max(2), 98)) > 215)  # a locked act is written in gray
+            free = [n for n in rows if rows[n][2]]
+            pick = act if act in free else max((n for n in free if not self.tired("raid", name, n)), default=None) if not act else None
+            if pick is None or self.tired("raid", name, pick):
+                a.click(fr.ox + .446 * fr.w, fr.oy + .66 * fr.h)
+                a.pause(.6)
+                continue
+            a.click(fr.ox + rows[pick][0] * fr.w, fr.oy + (rows[pick][1] - .012) * fr.h)
+            a.pause(.9)
+            fr, ws = self.look()
+            go = next(((x, y) for t, x, y in ws if t == "selectstage"), None)
+            if go:
+                return ("raid", name, pick, *go)
+        return None
+
+    def hard(self, ws, fr, want, y0):
+        """The Normal / Hard switch. False when Hard isn't there."""
+        word = "hard" if want else "normal"
+        hit = next(((x, y) for t, x, y in ws if t == word and (y < fr.oy + y0 * fr.h if y0 < .5 else y > fr.oy + y0 * fr.h)), None)
+        if hit:
+            self.app.click(*hit)
+            self.app.pause(.7)
+        return bool(hit) or not want
+
+    def stage(self, name, act, hard):
+        """One story stage by name. act 7 is Infinite."""
+        a, tab = self.app, "inf" if act == 7 else "mine"
+        if self.tired(tab, name, act):
+            return None
+        fr, ws, at = self.goto("story")
+        if at != "story":
+            return at
+        for go in range(3):
+            if self.tap([w for w in ws if w[1] < fr.ox + .24 * fr.w], name):
+                break
+            a.wheel(fr.ox + .16 * fr.w, fr.oy + .6 * fr.h, -5)
+            a.pause(.7)
+            fr, ws = self.look()
+        else:
+            return None
+        a.pause(1.2)
+        a.wheel(fr.ox + .32 * fr.w, fr.oy + .6 * fr.h, -12 if act > 5 else 12)
+        a.pause(.8)
+        fr, ws = self.look()
+        word = "infinite" if act == 7 else f"act{act}"
+        row = next(((x, y) for t, x, y in ws if t == word and .25 * fr.w < x - fr.ox < .39 * fr.w), None)
+        if not row:
+            return None
+        a.click(*row)
+        a.pause(1)
+        fr, ws = self.look()
+        if act != 7 and not self.hard(ws, fr, hard, .68):
+            return None
+        fr, ws = self.look()
+        here = {t for t, x, y in ws if x > fr.ox + .4 * fr.w and y < fr.oy + .4 * fr.h}
+        go = next(((x, y) for t, x, y in ws if t == "selectstage"), None)
+        if not go or word not in here:  # a locked act doesn't open
+            self.note(f"{meme_name(name)} {'Infinite' if act == 7 else f'Act {act}'} isn't open yet")
+            return None
+        return (tab, name, act, *go)
+
+    PAY = {"gems": {"raid": 125, "mine": 40, "inf": 20}, "gold": {"mine": 100, "inf": 7, "raid": 0}, "xp": {"mine": 45, "raid": 75, "inf": 45}}
+
+    def best_stage(self, aim):
+        """The stage that brings the most of this per minute, from the matches so far. Something it hasn't tried yet gets one try first."""
+        runs, rate = self.app.lessons.data["runs"], {}
+        for r in runs:
+            if r["who"] != "macro":
+                continue
+            tab = "raid" if r["map"] in self.RAIDS else "mine"
+            if r["act"] == 7:
+                continue
+            k = (tab, r["map"], r["act"])
+            n, w, t = rate.get(k, (0, 0, 0))
+            rate[k] = (n + 1, w + r["won"], t + r["secs"])
+        score = {k: self.PAY[aim][k[0]] * w / max(1, t) for k, (n, w, t) in rate.items() if w and (k[0] == "raid" or k[1] in MEME_MAPS)}
+        order = sorted((k for k in score if not self.tired(*k)), key=lambda k: -score[k])
+        if aim != "gold" and not any(k[0] == "raid" for k in rate):
+            got = self.raid(0, 0, False)
+            if got:
+                return got
+        for tab, name, act in order[:4]:
+            got = self.raid(self.RAIDS.index(name) + 1, act, False) if tab == "raid" else self.stage(name, act, False)
+            if got:
+                if got not in ("ready", "match"):
+                    self.note(f"Best for {aim}: {meme_name(name)} Act {act}")
+                return got
+        return self.stage("pizzaplace", 1, False) if not order else None
+
+    # ------- windows in the lobby. Only buttons with the right word get pressed, and only after the window was recognized
+    def window(self, button, sign, right=False):
+        """Open one of the lobby's windows. (picture, words) when it is really open."""
+        a = self.app
+        for _ in range(3):
+            fr, ws = self.look()
+            if any(t.startswith(sign) for t, _, _ in ws):
+                return fr, ws
+            if not self.tap([w for w in ws if (w[1] > fr.ox + .92 * fr.w if right else w[1] < fr.ox + .15 * fr.w)], *button):
+                a.pause(.8)
+                continue
+            a.pause(1.6)
+        fr, ws = self.look()
+        return (fr, ws) if any(t.startswith(sign) for t, _, _ in ws) else None
+
+    @staticmethod
+    def lit(fr, x, y, w=.05, h=.018):
+        """Is this button in color? The game paints a button gray when there is nothing behind it."""
+        p = fr.rgb[int((y - h) * fr.h):int((y + h) * fr.h), int((x - w) * fr.w):int((x + w) * fr.w)].astype(int)
+        return p.size > 0 and float(np.median(p.max(2) - p.min(2))) > 55
+
+    def shut(self, x, y):
+        fr = self.app.frame()
+        self.app.click(fr.ox + x * fr.w, fr.oy + y * fr.h)
+        self.app.pause(1)
+
+    def gifts(self):
+        """Collect what is free: login reward, quests, achievements and the free row of the Battlepass. Never buys anything."""
+        a, got = self.app, []
+        fr, ws, at = self.goto("lobby")
+        if at != "lobby":
+            return
+        self.show("Meme Defense", "Rewards", "Collecting what is free")
+        w = self.window(("dailyrewards", "dallyrewards"), ("thisweek", "loginrewards", "logineveryday"))
+        if w:
+            hit = next(((x, y) for t, x, y in w[1] if t == "claim" and x > w[0].ox + .5 * w[0].w), None)
+            if hit:
+                a.click(*hit)
+                a.pause(1.5)
+                got.append("login reward")
+            self.shut(.9547, .2552)
+        w = self.window(("quests",), ("searchquests",), True)
+        if w:
+            hit = next(((x, y, int(m.group(1))) for t, x, y in w[1] for m in [re.fullmatch(r"cla[il1]ma[l1i]{2}(\d+)", t)] if m), None)
+            if hit and hit[2] > 0:  # "Claim All (3)". The Claim buttons of VIP quests lead to the shop, so those stay alone
+                a.click(hit[0], hit[1])
+                a.pause(1.5)
+                got.append(f"{hit[2]} quests")
+            self.shut(.8352, .1563)
+        w = self.window(("achievements",), ("completion",))
+        if w:
+            for page in range(3):
+                for row in range(6):
+                    fr = a.frame()
+                    a.click(fr.ox + .29 * fr.w, fr.oy + (.2527 + .0965 * row) * fr.h)
+                    a.pause(.35)
+                    fr = a.frame()
+                    for x, y in ((.631, .739), (.79, .266)):
+                        if self.lit(fr, x, y):
+                            a.click(fr.ox + x * fr.w, fr.oy + y * fr.h)
+                            a.pause(1.2)
+                            got.append("achievements")
+                a.wheel(fr.ox + .29 * fr.w, fr.oy + .6 * fr.h, -8)
+                a.pause(.6)
+            self.shut(.8352, .1563)
+        w = self.window(("battlepass", "season1", "battiepass"), ("buypremium", "premiumpass", "battlepassexp"), True)
+        if w:
+            if any(t in ("claimall", "claimaii") for t, _, _ in w[1]) and self.lit(w[0], .80, .845):
+                a.click(w[0].ox + .80 * w[0].w, w[0].oy + .845 * w[0].h)
+                a.pause(1.5)
+                got.append("Battlepass")
+            self.shut(.8482, .1941)
+        self.note("Free rewards: " + (", ".join(dict.fromkeys(got)) if got else "nothing new right now"))
+
+    # ------- the best team out of everything the player has
+    def tiles(self, fr):
+        """Units on this page of the lobby's Units window: [(name, level, cost, column, y of the tile, x, y)]"""
+        rows, out = self.raw(fr, .196, .195, .592, .662, 1500), []
+        for t, x, y in rows:
+            name = re.sub(r"[^a-z0-9]", "", t.lower())
+            if len(name) < 3 or re.match(r"[li1]v[lit1]", name) or re.fullmatch(r"[a-z]{0,2}\d{2,4}", name):
+                continue
+            col = min(range(5), key=lambda c: abs(x - .2404 - .0773 * c - .015))
+            cx, cy = .2404 + .0773 * col, y - .0475
+            lv = next((re.sub(r"\D", "", q[0]) for q in rows if re.match(r"\s*[Ll][vV]", q[0]) and abs(q[1] - cx + .025) < .035 and abs(q[2] - cy + .0555) < .02), "")
+            yen = next((re.sub(r"\D", "", q[0]) for q in rows if q is not (t, x, y) and re.search(r"\d{3}", q[0]) and abs(q[1] - x) < .035 and 0 < y - q[2] < .024), "")
+            if not .215 < cy < .60 or any(q[0] != t and abs(q[1] - x) < .03 and .006 < q[2] - y < .02 for q in rows):  # the price stands right above the name
+                continue
+            c = int(yen) if yen else 0
+            out.append((name, int(lv) if lv else 1, c - 7000 if 7000 < c < 8000 else c, col, cy, cx, y))
+        return out
+
+    @staticmethod
+    def allowed(fr):
+        """How many of the chosen unit may stand at once: the number beside the little skull. 0 = not found."""
+        a = fr.rgb[int(.24 * fr.h):int(.285 * fr.h), int(.68 * fr.w):int(.80 * fr.w)]
+        H = a.shape[0]
+        _, _, st, _ = cv2.connectedComponentsWithStats((a.min(2) > 170).astype(np.uint8))
+        c = sorted((q for q in st[1:] if .15 * H < q[3] < .42 * H and q[4] > .007 * H * H and q[2] < q[3] * 1.1), key=lambda q: q[0])
+        if len(c) < 2 or c[-2][3] < .32 * H:
+            return 0
+        x, y, w, h, _ = c[-1]
+        if w < .5 * h:
+            return 1
+        d = cv2.resize(a[max(0, y - 3):y + h + 3, max(0, x - 2):x + w + 2].min(2), None, fx=44 / h, fy=44 / h, interpolation=cv2.INTER_CUBIC)
+        line = cv2.copyMakeBorder(np.hstack([d] * 4), 60, 60, 60, 60, cv2.BORDER_CONSTANT, value=20)
+        res, _ = get_ocr()(cv2.cvtColor(line, cv2.COLOR_GRAY2RGB))
+        got = [ch for q in res or [] for ch in q[1] if ch in "123456789"]
+        return int(max(set(got), key=got.count)) if got else 0
+
+    @staticmethod
+    def worn(fr, col, cy):
+        """A tile of a unit in the team has a green check mark in its lower left corner."""
+        x = .2404 + .0773 * col
+        p = fr.rgb[int((cy + .02) * fr.h):int((cy + .056) * fr.h), int((x - .036) * fr.w):int((x - .016) * fr.w)].astype(int)
+        g = (p[..., 1] > 150) & (p[..., 1] > p[..., 0] + 60) & (p[..., 1] > p[..., 2] + 60)
+        return bool(p.size and g.mean() > .08)
+
+    def study_unit(self, name):
+        """The card of the chosen unit in the lobby, at its last upgrade: {dps, most, shape, money, on}"""
+        a = self.app
+        for go in range(3):
+            fr = a.frame()
+            x, y = fr.ox + .8215 * fr.w, fr.oy + .2222 * fr.h
+            a.click(x, y)  # the last upgrade: shows the unit as it is at the end
+            a.pause(.4)
+            rows = self.raw(a.frame(), .605, .24, .86, .80, 1000)
+            low = " ".join(t for t, _, y in rows if .655 < y < .71)
+            if "dps" in low.lower() or "income" in low.lower():
+                break
+        said = {re.sub(r"[^a-z0-9]", "", t.lower()): (t, y) for t, _, y in rows}
+        tip = " ".join(t for t, _, y in rows if y < .43).lower()
+        self.aim(fr, fr.ox + .385 * fr.w, fr.oy + .705 * fr.h)
+        a.pause(.3)
+        fr = a.frame()
+        title = [re.sub(r"[^a-z0-9]", "", t.lower()) for t, _, y in self.raw(fr, .61, .28, .80, .35, 700) if y > .312]
+        name = title[0] if title and len(title[0]) > 2 and not title[0].startswith(("newatt", "upgrade", "cost", "click")) else name
+        m = re.search(r"([\d,.]+)\s*[kK]?\s*/", low) or re.search(r"([\d,]+\.?\d*)", low)
+        dps = float(m.group(1).replace(",", "").rstrip(".") or 0) if m else 0
+        most = self.allowed(fr)
+        money = "income" in low.lower() or any(w in name for w in MEME_MONEY)
+        shape = next((s for s in ("full", "line", "cone", "circle", "single") if f"{s} aoe" in tip or f"{s}aoe" in tip), None)
+        hits = re.search(r"(\d+)\s*hit", tip)
+        return {"name": name, "dps": dps, "most": most or 2, "shape": shape, "hits": int(hits.group(1)) if hits else 1, "money": money, "on": "unequip" in said, "can": "equip" in said}
+
+    def best_team(self):
+        """Look at every kind of unit the player has, fully upgraded, and put the strongest ones on."""
+        a = self.app
+        fr, ws, at = self.goto("lobby")
+        if at != "lobby":
+            return
+        self.show("Meme Defense", "Best team", "Looking at your units")
+        now = [n for _, _, n in self.slots(fr, True)]
+        places = len(self.slots(fr))
+        places += any(t == "empty" for t, x, y in ws if y > fr.oy + .85 * fr.h)
+        w = self.window(("units",), ("quicksell", "souitransfer", "soultransfer"))
+        if not w:
+            self.note("Couldn't open the Units window")
+            return
+        a.wheel(fr.ox + .39 * fr.w, fr.oy + .5 * fr.h, 40)
+        a.pause(.6)
+        have, seen, day = {}, None, datetime.date.today().isoformat()
+        known = a.lessons.data.get("roster", {})
+        for page in range(14):
+            fr = a.frame()
+            found = self.tiles(fr)
+            sign = [(t[0], t[3], round(t[4], 2)) for t in found]
+            if not found or sign == seen:
+                break
+            seen = sign
+            for name, lv, yen, col, cy, cx, _ in found:
+                name = next((n for n in have if len(n) > 4 and difflib.SequenceMatcher(None, n, name).ratio() >= .78), name)  # "daller" is a Baller
+                old = have.get(name)
+                if old and old["lvl"] >= lv or len(have) > 26:
+                    continue
+                was = known.get(name)
+                if was and was["dps"] and abs(was["lvl"] - lv) < 4 and was.get("day") == day and name in known:  # read it earlier today
+                    have[name] = {**was, "name": name, "lvl": lv, "on": self.worn(fr, col, cy)}
+                    continue
+                a.click(fr.ox + cx * fr.w, fr.oy + cy * fr.h)
+                a.pause(.45)
+                c = self.study_unit(name)
+                old = have.get(c["name"])
+                if (c["on"] or c["can"]) and not (old and old["lvl"] >= lv):
+                    have[c["name"]] = {**c, "lvl": lv, "cost": yen}
+            a.wheel(fr.ox + .39 * fr.w, fr.oy + .5 * fr.h, -5)
+            a.pause(.6)
+        if len(have) < 2:
+            self.note("Couldn't read your units")
+            self.shut(.8352, .1563)
+            return
+        for c in have.values():
+            c["worth"] = c["dps"] * self.SHAPES.get(c["shape"], 1.5) * c["most"]
+        farm = sorted((c for c in have.values() if c["money"]), key=lambda c: (-c["lvl"], not c["on"]))[:1]
+        fight = sorted((c for c in have.values() if not c["money"] and c["dps"]), key=lambda c: -c["worth"])
+        team = farm + fight[:places - len(farm)]
+        if fight and not any(c["cost"] and c["cost"] <= 1000 and not c["money"] for c in team):  # something has to be affordable before the first wave
+            cheap = next((c for c in fight if c["cost"] and c["cost"] <= 1000), None)
+            if cheap:
+                team[-1] = cheap
+        self.note("Your units, fully upgraded: " + ", ".join(f"{c['name']} {c['worth'] / 1000:.1f}k" for c in fight[:9]) + (f". Earns yen: {farm[0]['name']}" if farm else ""))
+        want = {c["name"] for c in team}
+        out = [c["name"] for c in have.values() if c["on"] and c["name"] not in want]
+        into = [c for c in team if not c["on"]]
+        keep = []
+        for c in into:  # only a real step up is worth a change
+            weak = min((have[n] for n in out), key=lambda q: q["worth"] if not q["money"] else 1e9, default=None)
+            if weak is None or c["money"] or c["worth"] > 1.12 * weak["worth"]:
+                keep.append((c["name"], weak["name"] if weak else None))
+                if weak:
+                    out.remove(weak["name"])
+        done = []
+        for new, old in keep:
+            if old and not self.press_unit(old, "unequip"):
+                continue
+            if self.press_unit(new, "equip"):
+                done.append(f"{new} for {old}" if old else new)
+            elif old:
+                self.press_unit(old, "equip")
+        self.shut(.8352, .1563)
+        a.lessons.data["roster"] = {n: {k: c[k] for k in ("dps", "most", "shape", "lvl", "money", "cost")} | {"day": c.get("day", day)} for n, c in have.items()}
+        a.lessons.save()
+        self.note("Best team: " + (", ".join(done) if done else "you already have it on" + (f" ({', '.join(n for n in now if n)})" if now else "")))
+
+    def press_unit(self, name, word):
+        """Find a unit in the list and press its big button, but only when the card shows that unit and the button says the right word."""
+        a = self.app
+        fr = a.frame()
+        a.wheel(fr.ox + .39 * fr.w, fr.oy + .5 * fr.h, 40)
+        a.pause(.6)
+        for page in range(12):
+            fr = a.frame()
+            hits = [t for t in self.tiles(fr) if t[0] == name or len(name) > 4 and difflib.SequenceMatcher(None, t[0], name).ratio() >= .78]
+            for _, lv, yen, col, cy, cx, _ in sorted(hits, key=lambda t: -t[1])[:3]:
+                a.click(fr.ox + cx * fr.w, fr.oy + cy * fr.h)
+                self.aim(fr, fr.ox + .385 * fr.w, fr.oy + .705 * fr.h)
+                a.pause(.45)
+                now = a.frame()
+                rows = self.raw(now, .605, .28, .82, .80, 1000)
+                title = "".join(re.sub(r"[^a-z0-9]", "", t.lower()) for t, _, y in rows if y < .36)
+                hit = next(((x, y) for t, x, y in rows if y > .73 and re.sub(r"[^a-z]", "", t.lower()) == word), None)
+                near = difflib.SequenceMatcher(None, name, title).find_longest_match(0, len(name), 0, len(title)).size
+                if near >= max(3, .6 * len(name)) and hit:
+                    a.click(now.ox + hit[0] * now.w, now.oy + hit[1] * now.h)
+                    a.pause(1.1)
+                    said = "".join(re.sub(r"[^a-z]", "", t.lower()) for t, _, y in self.raw(a.frame(), .605, .73, .82, .80, 700))
+                    return ("unequip" in said) == (word == "equip")
+            a.wheel(fr.ox + .39 * fr.w, fr.oy + .5 * fr.h, -5)
+            a.pause(.5)
+        return False
 
     # -------------------------------------------------- the loop
     def run(self):
@@ -6739,13 +7602,25 @@ class Meme:
             raise Enough()
         if meme_place(self.look()[1]) == "ready" and self.here():
             return
-        for tab in ("hourly", "daily", "weekly", "story"):
-            got = self.story() if tab == "story" else self.pick(tab)
+        q = a.set
+        try:
+            told, now = a.lessons.data.setdefault("extras", {}), time.time()  # kept in the file, so a new START doesn't do it all again
+            if q["gifts"] and not 0 <= now - told.get("gifts", 0) < 7200:
+                told["gifts"] = now
+                a.lessons.save()
+                self.gifts()
+            if q["m_team"] and not 0 <= now - told.get("team", 0) < 10800:
+                told["team"] = now
+                self.best_team()
+        except (KeyError, ValueError, IndexError) as e:  # extras never stop the farming
+            self.note(f"Skipped an extra: {type(e).__name__} {e}")
+        for tab in ("hourly", "daily", "weekly", "side") if q["m_chal"] else ("side",):
+            got = self.side() if tab == "side" else self.pick(tab)
             if got in ("ready", "match"):  # started in the middle of a match: finish it first
                 self.fight()
                 return
             if got:
-                self.play(tab, *got)
+                self.play(*got) if tab == "side" else self.play(tab, *got)
                 return
         wait = max(20, self.t_hour - time.time() + 6)
         self.note(f"Nothing left to play. The next challenges come in {span(wait)}")
@@ -6797,7 +7672,7 @@ class App(tk.Tk):
         self.set = {"timeout": 6, "buffer": 5, "speed": "Auto", "webhook": "", "user_id": "", "seen": "",
                     "farm_on": False, "farm_mode": "Legend", "farm_map": 0, "farm_ch": 0, "farm_diff": 0, "farm_meter": 100,
                     "farm_slots": [None] * 3, "farm_slot": 0, "farm_every": 30, "farm_aim": "mine", "ease": True, "phone": "", "phone_uid": "", "phone_old": [], "rejoin": True, "play": [True] * NUM_STAGES,
-                    "game": "anime", "learn": True, "look": "mine", "w_season": "", "w_sky": "clear", "w_part": "", "wx": False, "place": None, "unit": "", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {},
+                    "game": "anime", "learn": True, "m_aim": "climb", "m_chal": True, "m_world": 4, "m_act": 0, "m_hard": False, "m_raid": 0, "m_ract": 0, "m_team": False, "m_share": False, "look": "mine", "w_season": "", "w_sky": "clear", "w_part": "", "wx": False, "place": None, "unit": "", "small": False, "sound": True, "mouse": True, "tester": False, "pics": True, "goal": 0, "goal_day": "", "maps": {},
                     "farm_item": "Trait Crystals", "half": True, "brain": False, "evo": "", "evo_go": True, "okay": "", "roll_unit": "", "roll_want": ["Fortune", "Bonsai", "Tempest", "Mimic", "Lotus"], "roll_most": 25, "amb": True, "vol": 40, "gifts": True, "daily": True, "weekly": True, "reopen": True, "chamber": False, "stop_by": "off", "stop_then": "afk"}
         self.small, self.small_key, self.tab, self.btab, self.thumbs, self.look = None, None, 0, None, {}, {}
         self.chart, self.came, self.entry = 0, None, None
@@ -6827,7 +7702,7 @@ class App(tk.Tk):
 
         # what the window shows
         self.lines = []
-        self.lessons = Lessons(self)
+        self.lessons, self.mtab = Lessons(self), 0
         self.choosing, self.menu, self.meme, self.meme_view = "--asleep" not in __import__("sys").argv, False, None, ("", "", "")
         self.mode, self.current, self.found, self.phase = "idle", None, None, ""
         self.done = [False] * NUM_STAGES
@@ -7524,13 +8399,13 @@ class App(tk.Tk):
             if not self.new_version:
                 self.text(d, 210, 591, "F8 stops it anytime" if now else "Keep Roblox open and uncovered", 13, SOFT, shadow=False)
             d.rounded_rectangle([14 * S, 614 * S, 406 * S, 668 * S], radius=16 * S, fill=(*_ints(_mix(PAGE, BOX, .5)), 235))
-            for i, (n, lab, icon) in enumerate((("log", "Activity", "stats"), ("bell", "Alerts", "bell"), ("gear", "Settings", "gear"))):
-                x, hot = 79 + i * 131, self.hot == n
+            for i, (n, lab, icon) in enumerate((("mfarm", "Side farm", "farm"), ("log", "Activity", "stats"), ("bell", "Alerts", "bell"), ("gear", "Settings", "gear"))):
+                x, hot = 63 + i * 98, self.hot == n
                 if hot:
-                    d.rounded_rectangle([(x - 58) * S, 617 * S, (x + 58) * S, 665 * S], radius=14 * S, fill=(*HOT, 235))
+                    d.rounded_rectangle([(x - 46) * S, 617 * S, (x + 46) * S, 665 * S], radius=14 * S, fill=(*HOT, 235))
                 self.put_icon(im, icon, x, 634, .8)
                 self.text(d, x, 654, lab, 12.5, CREAM if hot else SOFT, shadow=False)
-                self.hits[n] = (x - 62, 612, x + 62, 668)
+                self.hits[n] = (x - 48, 612, x + 48, 668)
         if self.new_version:
             d.rounded_rectangle([84 * S, 580 * S, 336 * S, 604 * S], radius=12 * S, fill=(*ACC, 255 if self.hot == "update" else 225))
             self.text(d, 210, 591.5, f"Update {self.new_version} is ready. Press to restart", 13, CREAM, shadow=False)
@@ -7605,14 +8480,14 @@ class App(tk.Tk):
 
     # -------------------------------------------------------------------- pages
     PY = 148  # where a page starts, in window units
-    TITLES = {"gear": "Settings", "help": "How to start", "log": "Activity", "bell": "Alerts", "farm": "Plan", "units": "Units", "stats": "Stats", "setup": "Quick check", "news": f"Update {VERSION}"}
+    TITLES = {"gear": "Settings", "help": "How to start", "log": "Activity", "bell": "Alerts", "farm": "Plan", "mfarm": "Side farm", "units": "Units", "stats": "Stats", "setup": "Quick check", "news": f"Update {VERSION}"}
     TABS = ("Look", "Play", "Auto", "Help")
 
     def make_sheet(self):
         S, hot = self.S, self.hot
         w = self.weather.now
         key = (self.page, hot, json.dumps(self.set), self.boot, self.scan_note, self.period, self.tab, self.scene.theme, self.scene.acc, str(self.look), self.btab, self.phone.ok, self.resp, len(self.lines),
-               self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto), str((self.ptab, self.utab, self.lab, self.practice, self.sure, self.brain.ver, self.brain.when, self.lab_note, self.roll_note, self._need)), self.chart, w and w["at"], self.weather.why)
+               self.scroll, getattr(self, "copied", 0), self.note, self.drop, self.running(), self.stages.ver, str(self._auto), str((self.mtab, self.lessons.count(), self.ptab, self.utab, self.lab, self.practice, self.sure, self.brain.ver, self.brain.when, self.lab_note, self.roll_note, self._need)), self.chart, w and w["at"], self.weather.why)
         if key == self.sheet_key:
             return
         self.sheet_key = key
@@ -7626,7 +8501,7 @@ class App(tk.Tk):
         self.put_icon(im, "back", 33, 60, .72)
         title = {0: "Discord", 1: "Phone"}.get(self.btab, "Alerts") if self.page == "bell" else self.TITLES[self.page]
         self.text(d, 60, 59, title.upper(), 27, CREAM, "f_num", "lm")
-        {"gear": self.settings_page, "stats": self.stats_page, "setup": self.setup_page, "farm": self.farm_page, "units": self.units_tab, "bell": self.alerts_page, "news": self.news_page, "help": self.help_page,
+        {"gear": self.settings_page, "stats": self.stats_page, "setup": self.setup_page, "farm": self.farm_page, "mfarm": self.mfarm_page, "units": self.units_tab, "bell": self.alerts_page, "news": self.news_page, "help": self.help_page,
          "log": self.log_page}[self.page]()
         self.sheet_hits = {k: (a, b + self.PY, c, e + self.PY) for k, (a, b, c, e) in self.H.items()}
         self.sheet = self.finish(im)
@@ -8578,6 +9453,91 @@ class App(tk.Tk):
         """While a list is open, nothing under it can be pressed."""
         self.H = {k: v for k, v in self.H.items() if k in ("back", "farm_off", "pp0", "pp1", key) or k.startswith("farm_aim")}
 
+    MGOALS = (("climb", "New stages", "flag"), ("gems", "Gems", "gem"), ("gold", "Gold", "gold"), ("xp", "Unit XP", "units"), ("raid", "Raids", "power"), ("inf", "Infinite", "reload"), ("mine", "My stage", "pic"), ("off", "Nothing", "off"))
+    MWORLDS = ("Happy Home", "Royal Clash", "Graveyard", "Snowed In", "Pizza Place")
+    MRAIDS = ("Any I can win", "Royal Arena", "Cursed Beach")
+
+    def mfarm_page(self):
+        """Meme Defense: what it plays while no challenge is open, and the extras."""
+        q, S, d = self.set, self.S, self.d
+        self.pills([("mt0", "Farm"), ("mt1", "Extras")], f"mt{self.mtab}")
+        if self.mtab:
+            for i, (n, icon, lab, note) in enumerate((("m_team", "units", "Best team", "Puts your strongest units on by itself"), ("gifts", "gift", "Free rewards", "Login, quests, achievements, Battlepass. Never buys"),
+                                                      ("learn", "brain" if "brain" in self.scene.icons else "stats", "Learn from matches", "From its own and from yours" + ("" if q["m_share"] else ". Stays on your PC")),
+                                                      ("m_share", "chat", "Share what works", "Off: nothing leaves your PC" if self.phone.link() else "Needs phone control from our Discord"))):
+                y = 122 + i * 62
+                self.label(y, lab, note if n != "m_share" or not q["m_share"] else ("Only winning unit places. No names, no account" if self.phone.link() else "Waiting: link phone control first"), icon)
+                self.switch(n, y, q[n])
+                self.rule(y + 31)
+            seen, yours = self.lessons.count()
+            maps = len(self.lessons.data.get("maps", {}))
+            self.small_print(386, f"Learned from {seen} matches, {yours} of them yours" + (f", and {maps} new map{'s' if maps != 1 else ''}." if maps else "."), 2, size=13.5)
+            if self.note:
+                self.small_print(440, self.note, 3, GOLD)
+            return
+        self.text(d, 28, 97, "While no challenge is open", 14.5, CREAM, anchor="lm", shadow=False)
+        for i, (aim, lab, icon) in enumerate(self.MGOALS):
+            n, x, y, me = "m_aim_" + aim, 28 + (i % 4) * 92, 112 + (i // 4) * 72, q["m_aim"] == aim
+            d.rounded_rectangle([x * S, y * S, (x + 87) * S, (y + 66) * S], radius=14 * S, fill=(*(ACC if me else HOT if self.hot == n else BOX), 255))
+            self.put_icon(self.im, icon, x + 43.5, y + 24, .74, 1 if me else .8)
+            self.text(d, x + 43.5, y + 51, lab, 12, CREAM if me else SOFT, shadow=False)
+            self.H[n] = (x, y, x + 87, y + 66)
+        aim, y = q["m_aim"], 290
+        if aim in ("mine", "inf"):
+            self.label(y, "World")
+            self.stepper("m_world", y, self.MWORLDS[q["m_world"]], 190)
+            y += 46
+        if aim == "mine":
+            self.label(y, "Act")
+            self.stepper("m_act", y, f"Act {q['m_act'] + 1}", 190)
+            y += 46
+        if aim == "raid":
+            self.label(y, "Raid")
+            self.stepper("m_raid", y, self.MRAIDS[q["m_raid"]], 170)
+            y += 46
+            self.label(y, "Act")
+            self.stepper("m_ract", y, ("Newest open", "Act 1", "Act 2", "Raid Boss")[q["m_ract"]], 170)
+            y += 46
+        if aim in ("mine", "raid"):
+            self.label(y, "Difficulty")
+            self.chips(y, [("m_hard0", "Normal"), ("m_hard1", "Hard")], 190, 392, "m_hard1" if q["m_hard"] else "m_hard0", 32)
+            y += 46
+        say = {"climb": "Clears new story stages one after the other. When everything new is too hard, it trains your units on a stage it wins.",
+               "gems": "Plays the raid or stage that gives the most gems for the time it takes you.", "gold": "Plays the stage that gives the most gold for the time it takes you.",
+               "xp": "Plays the stage that levels your units the fastest.", "raid": "Learns a new raid map by itself in a minute or two.",
+               "inf": "Opens when all 6 acts of a world are cleared. Plays until the enemies win, then starts over.", "mine": "Plays this stage again and again.",
+               "off": "Only plays challenges, then waits for the next ones."}[aim]
+        self.small_print(y + 2 if y > 290 else 282, say, 3, size=13.5)
+        self.rule(440)
+        self.label(468, "Challenges first", "Hourly, daily and weekly", "flag")
+        self.switch("m_chal", 468, q["m_chal"])
+        if not q["m_chal"] and aim == "off":
+            self.small_print(498, "Then there is nothing to do", 1, GOLD)
+
+    def mfarm_click(self, n):
+        """Buttons of that page. True when it was one of them."""
+        q = self.set
+        turn = {"m_world": 5, "m_act": 6, "m_raid": 3, "m_ract": 4}
+        if n in ("mt0", "mt1"):
+            self.mtab, self.note = int(n[2]), ""
+            return True
+        if n.startswith("m_aim_"):
+            q["m_aim"] = n[6:]
+        elif n in ("m_hard0", "m_hard1"):
+            q["m_hard"] = n[-1] == "1"
+        elif n in ("m_team", "m_chal", "m_share") or n in ("learn", "gifts") and self.page == "mfarm":
+            q[n] = not q[n]
+            if n in ("m_team", "gifts"):  # switched on: do it right away the next time the lobby is open
+                self.lessons.data.setdefault("extras", {}).pop("team" if n == "m_team" else n, None)
+            if n == "learn":
+                self.lessons.now = None
+        elif n[:-1] in turn and n[-1] in "+-":
+            q[n[:-1]] = (q[n[:-1]] + (1 if n[-1] == "+" else -1)) % turn[n[:-1]]
+        else:
+            return False
+        self.save_settings()
+        return True
+
     def farm_mine(self):
         S, q, d = self.S, self.set, self.d
         used = [bool(v) or i == q["farm_slot"] for i, v in enumerate(q["farm_slots"])]
@@ -8851,6 +9811,8 @@ class App(tk.Tk):
             if n is None and self.drop:
                 self.drop = None
             return
+        if self.page == "mfarm" and self.mfarm_click(n):
+            return
         if self.choose_click(n) or self.plan_click(n) or self.look_click(n):
             return
         if n == "go":
@@ -8923,7 +9885,7 @@ class App(tk.Tk):
             threading.Thread(target=self.check_update, daemon=True).start()
         elif n == "min":
             self.iconify()
-        elif n in ("gear", "help", "log", "bell", "news", "farm", "units", "stats"):
+        elif n in ("gear", "help", "log", "bell", "news", "farm", "mfarm", "units", "stats"):
             self.open_page(n)
         elif self.page == "farm" and self.page_open and n.startswith(("farm_", "pick")):
             self.farm_click(n)
@@ -9147,6 +10109,14 @@ class App(tk.Tk):
                 self.set[k] = bool(d.get(k, True))
             for k in ("daily", "weekly", "reopen", "gifts", "half", "evo_go", "amb"):
                 self.set[k] = bool(d.get(k, True))
+            if d.get("m_aim") in [g[0] for g in self.MGOALS]:
+                self.set["m_aim"] = d["m_aim"]
+            for k, most in (("m_world", 5), ("m_act", 6), ("m_raid", 3), ("m_ract", 4)):
+                if isinstance(d.get(k), int) and 0 <= d[k] < most:
+                    self.set[k] = d[k]
+            self.set["m_chal"] = bool(d.get("m_chal", True))
+            for k in ("m_hard", "m_team", "m_share"):
+                self.set[k] = bool(d.get(k, False))
             for k in ("small", "tester", "chamber", "brain"):
                 self.set[k] = bool(d.get(k, False))
             if d.get("farm_item") in ITEMS:
