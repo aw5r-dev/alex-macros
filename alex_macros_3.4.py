@@ -40,9 +40,12 @@ from pynput import keyboard
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 
-VERSION = "3.3"
+VERSION = "3.4"
 # newest first; shown inside the app after an update
 CHANGES = [
+    ("3.4", ["Change your stage from your phone. Press Pick stage in your phone channel and choose the map, act, difficulty and %.",
+             "It works for both games. In Meme Defense you can also pick raids and Infinite.",
+             "The phone panel shows the Meme Defense side farm when you play Meme Defense."]),
     ("3.3", ["Meme Defense has a side farm now: new stages, gems, gold, unit XP, raids, Infinite or a stage you pick. Press Side farm.",
              "It plays raids, and it learns new maps by itself.",
              "Best team: it looks at all your units, fully upgraded, and puts the strongest on. Switch it on under Side farm, Extras.",
@@ -2880,7 +2883,7 @@ class Phone:
     """Buttons on the player's phone. The Discord bot writes what was pressed into one message in a private channel;
     this reads that message every few seconds, does it, and writes back how things are going."""
     URL = re.compile(r"^https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d{15,22}/[\w-]{30,120}/messages/\d{15,22}$")
-    WISH = re.compile(r"`(start|stop|pic|farm-(?:mine|gold|gems|item|off)|(?:end|nap|quit)-(?:close|afk)|stop_by-(?:off|goal|[ht]\d{1,2})|stop_then-(?:afk|close|stop)):([0-9a-f]{8})`")
+    WISH = re.compile(r"`(start|stop|pic|stage-[am](?:\.\d{1,3}){3,6}|farm-(?:mine|gold|gems|item|off|climb|xp|raid|inf)|(?:end|nap|quit)-(?:close|afk)|stop_by-(?:off|goal|[ht]\d{1,2})|stop_then-(?:afk|close|stop)):([0-9a-f]{8})`")
 
     def __init__(self, app):
         self.app, self.seen, self.told, self.at, self.ok = app, None, None, 0.0, None
@@ -2891,15 +2894,64 @@ class Phone:
     def link(self):
         return self.app.set.get("phone") or ""
 
-    BUTTONS = [{"type": 1, "components": [{"type": 2, "style": 3, "label": "Start", "emoji": {"name": "\u25b6\ufe0f"}, "custom_id": "phone:start"},
-                                          {"type": 2, "style": 4, "label": "Stop", "emoji": {"name": "\u23f9\ufe0f"}, "custom_id": "phone:stop"},
-                                          {"type": 2, "style": 1, "label": "Show the game", "emoji": {"name": "\U0001f4f8"}, "custom_id": "phone:pic"},
-                                          {"type": 2, "style": 2, "label": "End session", "emoji": {"name": "\U0001f3c1"}, "custom_id": "phone:end"}]},
-               {"type": 1, "components": [{"type": 3, "custom_id": "phone:farm", "placeholder": "Side farm", "options": [
-                   {"label": "Side farm: " + n, "value": v} for v, n in (("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("item", "The item I picked"), ("off", "Off"))]}]},
-               {"type": 1, "components": [{"type": 3, "custom_id": "phone:auto", "placeholder": "Stop by itself", "options": [
-                   {"label": "Stop by itself: " + n, "value": "stop_by-" + v} for v, n in STOPS.items()] + [
-                   {"label": "Then: " + n, "value": "stop_then-" + v} for v, n in THENS.items()]}]}]
+    def buttons(self):
+        """What stands under the message. The Pick stage button carries the game and the stage that is chosen now, so the bot can show the right lists."""
+        meme = self.app.set["game"] == "meme"
+        aims = [(g[0], g[1]) for g in App.MGOALS] if meme else [("mine", "My pick"), ("gold", "Most gold"), ("gems", "Most gems"), ("item", "The item I picked"), ("off", "Off")]
+        b = lambda style, label, icon, n: {"type": 2, "style": style, "label": label, "emoji": {"name": icon}, "custom_id": "phone:" + n}
+        pick = lambda n, hint, opts: {"type": 1, "components": [{"type": 3, "custom_id": "phone:" + n, "placeholder": hint, "options": opts}]}
+        return [{"type": 1, "components": [b(3, "Start", "\u25b6\ufe0f", "start"), b(4, "Stop", "\u23f9\ufe0f", "stop"), b(1, "Pick stage", "\U0001f5fa\ufe0f", "stage:" + self.now()),
+                                           b(2, "Show the game", "\U0001f4f8", "pic"), b(2, "End session", "\U0001f3c1", "end")]},
+                pick("farm", "Side farm", [{"label": "Side farm: " + n, "value": v} for v, n in aims]),
+                pick("auto", "Stop by itself", [{"label": "Stop by itself: " + n, "value": "stop_by-" + v} for v, n in STOPS.items()]
+                     + [{"label": "Then: " + n, "value": "stop_then-" + v} for v, n in THENS.items()])]
+
+    def now(self):
+        """The chosen stage in short. a.mode.map.chapter.difficulty.%.how many others take turns with it, or m.place.act.hard"""
+        q = self.app.set
+        if q["game"] == "meme":
+            if q["m_aim"] == "raid":
+                return f"m.{4 + max(1, q['m_raid'])}.{q['m_ract']}.{int(q['m_hard'])}"
+            return f"m.{q['m_world']}.{7 if q['m_aim'] == 'inf' else q['m_act'] + 1}.{0 if q['m_aim'] == 'inf' else int(q['m_hard'])}"
+        others = sum(bool(v) for i, v in enumerate(q["farm_slots"]) if i != q["farm_slot"])
+        return f"a.{list(STAGES).index(q['farm_mode'])}.{q['farm_map']}.{q['farm_ch']}.{q['farm_diff']}.{q['farm_meter']}.{others}"
+
+    def stage(self, code):
+        """A stage picked on the phone. Everything is checked here, whatever the message says."""
+        a, q = self.app, self.app.set
+        game, *v = code.split(".")
+        v = [int(k) for k in v]
+        if (game == "m") != (q["game"] == "meme"):
+            return f"Your app is on {'Meme Defense' if q['game'] == 'meme' else 'Anime Incursion'} now. Press **Pick stage** again."
+        no = "That stage doesn't exist in this version. Update the app, then press **Pick stage** again."
+        if game == "m":
+            if len(v) != 3 or v[0] > 6 or v[2] > 1 or not (0 <= v[1] <= 3 if v[0] > 4 else 1 <= v[1] <= 7):
+                return no
+            place, act, hard = v
+            if place > 4:
+                q.update(m_aim="raid", m_raid=place - 4, m_ract=act, m_hard=bool(hard))
+            elif act == 7:
+                q.update(m_aim="inf", m_world=place)
+            else:
+                q.update(m_aim="mine", m_world=place, m_act=act - 1, m_hard=bool(hard))
+            name, first, extra = a.meme_farm(), q["m_chal"], ""
+        else:
+            if len(v) != 6 or v[0] >= len(STAGES):
+                return no
+            mode, (m, c, d, p, keep) = list(STAGES)[v[0]], v[1:]
+            if m >= len(STAGES[mode]["maps"]) or c >= STAGES[mode]["chapters"] or d >= len(DIFFS) or p not in METERS:
+                return no
+            others = sum(bool(o) for i, o in enumerate(q["farm_slots"]) if i != q["farm_slot"])
+            if not keep:
+                q["farm_slots"], q["farm_slot"] = [None] * 3, 0
+            q.update(farm_on=True, farm_aim="mine", farm_mode=mode, farm_map=m, farm_ch=c, farm_diff=d, farm_meter=p)
+            a._farm_touch = 0
+            name, first = a.farm_name(), q["half"]
+            extra = f" It takes turns with your other {'stage' if others == 1 else str(others) + ' stages'}." if keep and others else ""
+        a.ui(a.save_settings)
+        a.log("Stage changed from your phone")
+        return (f"Now farming **{name}**.{extra}" + (" It switches after this match." if a.running() else " Press Start when you want it to play.")
+                + (" Challenges still go first." if first else ""))
 
     def note(self, text, loud=False, picture=None):
         try:
@@ -2915,7 +2967,7 @@ class Phone:
         self.steps = (self.steps + [f"`{at}` {text}"])[-10:]
         self.pic = bool(picture)
         uid = a.set.get("phone_uid") if loud else ""
-        body = {"content": f"<@{uid}> {text}" if uid else "", "embeds": [self.card()], "components": self.BUTTONS,
+        body = {"content": f"<@{uid}> {text}" if uid else "", "embeds": [self.card()], "components": self.buttons(),
                 "allowed_mentions": {"users": [uid]} if uid else {"parse": []}, "flags": 0 if uid else 4096}
         if picture:
             body["attachments"] = [{"id": 0, "filename": "game.jpg"}]
@@ -2995,7 +3047,9 @@ class Phone:
                 day[k] = day.get(k, 0) + v
         q = a.set
         farm = "Off" if not q["farm_on"] else {"gold": "Most gold", "gems": "Most gems", "item": q["farm_item"], "evolve": f"Evolving {AWAKEN[q['evo']][0]}" if q["evo"] else "Evolve", "trait": f"Rolling {q['roll_unit']}"}.get(q["farm_aim"]) or a.farm_name()
-        if busy and a.aim != "mine" and a._auto:
+        if q["game"] == "meme":
+            farm = a.meme_farm()
+        elif busy and a.aim != "mine" and a._auto:
             farm += f"\n{a.farm_name(q=a._auto)}"
         return {"title": "\u26ab The app is closed" if closed else "\U0001f634 Asleep" if a.napping and not busy and not a.opening else "\U0001f7e1 Opening the game" if a.opening else ("\U0001f7e2 " if busy else "\u26aa ") + ("Running" if busy else "Stopped"),
                 "description": ("Open Alex Macros on your PC to use the buttons." if closed else f"**{head}**\n{sub}") + ("\n\n" + "\n".join(self.steps) if self.steps else ""),
@@ -3047,7 +3101,17 @@ class Phone:
                     break
             a.log(f"{'Started' if what == 'start' else 'Stopped'} from your phone")
             return ("Started." if what == "start" else "Stopped.") if a.running() == (what == "start") else "It is stopping.", None
+        if what.startswith("stage-"):
+            return self.stage(what[6:]), None
         aim = what[5:]
+        meme = a.set["game"] == "meme"
+        if aim not in ([g[0] for g in a.MGOALS] if meme else ("mine", "gold", "gems", "item", "off")):
+            return f"That is for the other game. Your app is on {'Meme Defense' if meme else 'Anime Incursion'} now.", None
+        if meme:
+            a.set["m_aim"] = aim
+            a.ui(a.save_settings)
+            a.log("Side farm changed from your phone")
+            return f"Side farm: {a.meme_farm()}." + (" It switches after this match." if a.running() and aim != "off" else ""), None
         a.set["farm_on"], a._farm_touch = aim != "off", 0
         if aim != "off":
             a.set["farm_aim"] = aim
@@ -3111,7 +3175,7 @@ class Phone:
             return self.wake.set()
         now = self.sign()
         if time.time() - self.at > 300 or (now != self.told and time.time() - self.at > 12):
-            self.call("PATCH", {"embeds": [self.card()]})
+            self.call("PATCH", {"embeds": [self.card()], "components": self.buttons()}, url=self.link() + "?with_components=true")
             self.told, self.at = now, time.time()
 
     def answer(self, m, said, where):
@@ -3128,16 +3192,16 @@ class Phone:
         if pic:
             self.pic = True
         card = self.card()
-        body = {"content": text, "embeds": [card]}
+        body = {"content": text, "embeds": [card], "components": self.buttons()}
         if pic:
             body["attachments"] = [{"id": 0, "filename": "game.jpg"}]
-        self.call("PATCH", body, pic, url=where)
+        self.call("PATCH", body, pic, url=where + "?with_components=true")
         self.told, self.at = self.sign(), time.time()
 
     def sign(self):
         """What has to change before the message is written again: not every second of a countdown."""
         c = self.card()
-        return re.sub(r"\d+:\d\d", "", c["title"] + c["description"]) + str(c["fields"])
+        return re.sub(r"\d+:\d\d", "", c["title"] + c["description"]) + str(c["fields"]) + self.now()
 
     def flush(self):
         """Wait until every step is on the phone."""
@@ -9456,6 +9520,18 @@ class App(tk.Tk):
     MGOALS = (("climb", "New stages", "flag"), ("gems", "Gems", "gem"), ("gold", "Gold", "gold"), ("xp", "Unit XP", "units"), ("raid", "Raids", "power"), ("inf", "Infinite", "reload"), ("mine", "My stage", "pic"), ("off", "Nothing", "off"))
     MWORLDS = ("Happy Home", "Royal Clash", "Graveyard", "Snowed In", "Pizza Place")
     MRAIDS = ("Any I can win", "Royal Arena", "Cursed Beach")
+
+    def meme_farm(self):
+        """The Meme Defense side farm in a few words."""
+        q = self.set
+        aim, hard = q["m_aim"], ", Hard" if q["m_hard"] else ", Normal"
+        if aim == "raid":
+            return f"{self.MRAIDS[q['m_raid']] if q['m_raid'] else 'Any raid I can win'}, {('newest act', 'Act 1', 'Act 2', 'Raid Boss')[q['m_ract']]}{hard}"
+        if aim == "inf":
+            return f"{self.MWORLDS[q['m_world']]}, Infinite"
+        if aim == "mine":
+            return f"{self.MWORLDS[q['m_world']]}, Act {q['m_act'] + 1}{hard}"
+        return {"climb": "New stages", "gems": "Most gems", "gold": "Most gold", "xp": "Unit XP", "off": "Off"}[aim]
 
     def mfarm_page(self):
         """Meme Defense: what it plays while no challenge is open, and the extras."""
